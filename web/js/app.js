@@ -3,6 +3,7 @@ import { createTagPanel, CJK, toPrompt, fmtCount } from './tags.js';
 import { createTagBoard, resolvePrompt, history, resetHistories, attachWeightHighlight, refreshWeightHighlights } from './prompt.js';
 import { createLibrary } from './library.js';
 import { createGallery } from './gallery.js';
+import { createQueue } from './queue.js';
 import { createAssets } from './assets.js';
 import { createBooru } from './booru.js';
 import { createAgent } from './agent.js';
@@ -120,6 +121,24 @@ const gallery = createGallery({
   restoreParams: (rec) => importDialog(rec.blob, null, { params: rec.params, rec }),
   downloadMany: (recs) => downloadMany(recs),
   onChange: () => paintStar(),
+});
+const queue = createQueue({
+  toast: (...a) => toast(...a),
+  openModal: (...a) => openModal(...a),
+  confirmDialog: (...a) => confirmDialog(...a),
+  freeze: () => freezeState(),
+  problem: (st) => generateProblem(st),
+  cost: (st) => {
+    const c = costInfo(st);
+    return c ? { anlas: c.anlas, text: c.text } : null;
+  },
+  describe: (st) => describeState(st),
+  run: (st, label) => queueRun(st, label),
+  isBusy: () => !!app.busy,
+  abort: () => app.busy?.abort(),
+  showRecords: (recs) => { shell?.nav?.('create'); showView(recs, 0); },
+  anlas: () => app.sub?.anlas ?? null,
+  onChange: () => paintQueueBtn(),
 });
 const assets = createAssets({
   api,
@@ -518,6 +537,8 @@ function bindControls() {
     b.addEventListener('click', () => { S.refTab = b.dataset.tab; renderTabs(); save(); });
   }
   $('#generate').addEventListener('click', generate);
+  $('#queue-btn').addEventListener('click', () => queue.open());
+  $('#queue-btn .q-ic').append(icon('list', 18));
   $('#busy-cancel').addEventListener('click', () => app.busy?.abort());
   $('#logout').addEventListener('click', () => logout());
   $('#hist-clear').addEventListener('click', clearHistory);
@@ -1351,6 +1372,47 @@ async function agentGenerate(frozen) {
   throw err || new Error('没能提交生成任务');
 }
 
+/** 批量任务跑一次：和手动生成共用 runTask，所以生成按钮上的「取消」也能中断它 */
+async function queueRun(state, label) {
+  if (app.busy) return { ok: false, busy: true };
+  const problem = generateProblem(state);
+  if (problem) return { ok: false, error: new Error(problem) };
+  let recs = null;
+  let error = null;
+  const ok = await runTask(label, async (signal) => {
+    try {
+      recs = await generateWith(state, signal);
+    } catch (e) {
+      error = e;
+      throw e;
+    }
+  });
+  if (ok) refreshSub();
+  return { ok, recs: recs || [], error, aborted: error?.name === 'AbortError' };
+}
+
+function describeState(src) {
+  const first = (t) => (t || '').split(/\r?\n/).map((x) => x.trim()).filter((x) => x && !x.startsWith('//')).join(' ');
+  const title = first(src.prompt) || src.characters.filter((c) => c.enabled).map((c) => first(c.prompt)).find(Boolean) || '';
+  const m = N.modelById(src.modelId);
+  const n = src.nSamples || 1;
+  const chars = src.characters.filter((c) => c.enabled).length;
+  return {
+    title: title.length > 120 ? `${title.slice(0, 120)}…` : title,
+    sub: [`${m.label} ${m.sub || ''}`.trim(), `${src.width}×${src.height}`, n > 1 ? `每次 ${n} 张` : '', chars ? `${chars} 个角色` : '', src.base ? '图生图' : '', src.seed !== '' ? `种子 ${src.seed} 起` : ''].filter(Boolean).join(' · '),
+  };
+}
+
+function paintQueueBtn() {
+  const b = $('#queue-btn');
+  if (!b) return;
+  const q = queue.badge();
+  b.querySelector('.q-badge').textContent = q.text;
+  b.classList.toggle('running', q.running);
+  b.classList.toggle('paused', q.paused);
+  b.title = q.text ? `批量任务 ${q.text} 次${q.paused ? '（已暂停）' : ''}` : '批量任务：把当前设置排队生成多次';
+}
+
 /** 冻结一份生成参数：文字参数深拷贝，参考图沿用同一份（不会被助手改） */
 const freezeState = () => ({ ...structuredClone(pick(S, PARAM_KEYS)), base: S.base, charRefs: [...S.charRefs], vibes: [...S.vibes] });
 
@@ -1452,10 +1514,20 @@ async function paintStar() {
   const b = $('#star-btn');
   if (!b) return;
   const rec = cur();
+  const label = b.querySelector('span:not(.icon)');
+  // 上传原图要几秒，点下去先亮星，传完再变成「已收藏」
+  const busy = !!rec && gallery.isSaving(rec);
+  b.classList.toggle('saving', busy);
+  if (busy) {
+    b.classList.add('starred');
+    label.textContent = '收藏中…';
+    b.title = '正在上传到云端图库';
+    return;
+  }
   const item = rec ? await gallery.savedItem(rec) : null;
-  if (rec !== cur()) return;
+  if (rec !== cur() || (rec && gallery.isSaving(rec))) return;
   b.classList.toggle('starred', !!item);
-  b.querySelector('span:not(.icon)').textContent = item ? '已收藏' : '收藏';
+  label.textContent = item ? '已收藏' : '收藏';
   b.title = item ? '已在云端图库：点击查看、移动或删除' : '收藏到云端图库（存在服务器上，换设备也能看到）';
 }
 
@@ -2158,6 +2230,7 @@ function resetUserView() {
   renderHistory();
   library.reset();
   gallery.reset();
+  queue.reset();
   assets.reset();
   booru.reset();
   agent.reset();

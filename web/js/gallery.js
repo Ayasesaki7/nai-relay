@@ -22,6 +22,7 @@ export function createGallery(deps) {
   const shaOf = new WeakMap(); // rec → Promise<sha>
   const thumbs = new Map(); // item id → { url, blob }
   const queue = [];
+  const saving = new Set(); // 正在上传的 rec，查看器上的星标立刻变成「收藏中」
   let active = 0;
   const ui = { close: null, album: 'all', q: '', sel: null, limit: PAGE, grid: null, obs: null };
   const { api, toast } = deps;
@@ -104,16 +105,25 @@ export function createGallery(deps) {
     if (!(await load())) return toast(`云端图库载入失败：${st.error || ''}`, 'error');
     let added = 0;
     let had = 0;
-    for (const [i, rec] of recs.entries()) {
-      if (recs.length > 2) toast(`正在收藏 ${i + 1} / ${recs.length}`, 'info', 1200);
-      try {
-        const r = await upload(rec, album);
-        if (r.existed) had++;
-        else added++;
-      } catch (e) {
-        toast(`收藏失败：${e.message}`, 'error', 6000);
-        break;
+    for (const rec of recs) saving.add(rec);
+    deps.onChange();
+    try {
+      for (const [i, rec] of recs.entries()) {
+        if (recs.length > 1) toast(`正在收藏 ${i + 1} / ${recs.length}`, 'info', 1200);
+        try {
+          const r = await upload(rec, album);
+          if (r.existed) had++;
+          else added++;
+        } catch (e) {
+          toast(`收藏失败：${e.message}`, 'error', 6000);
+          break;
+        } finally {
+          saving.delete(rec);
+          deps.onChange();
+        }
       }
+    } finally {
+      for (const rec of recs) saving.delete(rec);
     }
     const where = `「${albumName(album)}」`;
     if (added) toast(`已收藏 ${added} 张到${where}${had ? `，${had} 张之前已收藏` : ''}`, 'ok');
@@ -156,6 +166,7 @@ export function createGallery(deps) {
 
   /** 查看器上的「收藏」按钮 */
   async function starMenu(rec, anchor) {
+    if (saving.has(rec)) return toast('正在收藏，传完星标会变成「已收藏」', 'info', 2000);
     if (!(await load())) return toast(`云端图库载入失败：${st.error || ''}`, 'error');
     const have = await savedItem(rec);
     if (!have) return saveWithPicker([rec], anchor);
@@ -433,5 +444,5 @@ export function createGallery(deps) {
     ].filter(Boolean));
   }
 
-  return { load, reset, open, isOpen: () => !!ui.close, saveRecords, saveWithPicker, starMenu, savedItem, pickAlbum, hasAlbums: () => st.albums.length > 0, ready: () => st.state === 'ready' };
+  return { load, reset, open, isOpen: () => !!ui.close, isSaving: (rec) => saving.has(rec), saveRecords, saveWithPicker, starMenu, savedItem, pickAlbum, hasAlbums: () => st.albums.length > 0, ready: () => st.state === 'ready' };
 }
