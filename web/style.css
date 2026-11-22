@@ -761,6 +761,24 @@ input[type="range"]:focus { box-shadow: none; }
   z-index: 2;
 }
 .busy-text { font-size: 14px; font-weight: 600; }
+/* 有图的时候只在顶部显示一个小胶囊，不挡图，生成时也能接着看图、翻历史 */
+#view-img:not([hidden]) ~ .busy {
+  inset: 12px auto auto 50%;
+  transform: translateX(-50%);
+  flex-direction: row;
+  gap: 10px;
+  max-width: calc(100% - 24px);
+  padding: 6px 6px 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: rgba(17, 18, 24, 0.82);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  pointer-events: auto;
+}
+#view-img:not([hidden]) ~ .busy .ring { width: 18px; height: 18px; margin: 0; flex: none; }
+#view-img:not([hidden]) ~ .busy .busy-text { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+#view-img:not([hidden]) ~ .busy #busy-time { font-size: 11.5px; flex: none; }
+#view-img:not([hidden]) ~ .busy .btn { height: 26px; padding: 0 10px; flex: none; }
 .ring {
   width: 54px;
   height: 54px;
@@ -771,6 +789,7 @@ input[type="range"]:focus { box-shadow: none; }
   animation: spin 0.9s linear infinite;
   margin-bottom: 6px;
 }
+.viewer > .busy .ring { width: 40px; height: 40px; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .drop-hint {
   position: absolute;
@@ -818,6 +837,11 @@ input[type="range"]:focus { box-shadow: none; }
 .toolbar .meta { color: var(--faint); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .toolbar .meta b { color: var(--muted); font-weight: 500; }
 .tools { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+/* 参数信息只占一小块（放不下就省略），按钮尽量用满剩下的宽度，少折一行图片就大一些 */
+.toolbar .meta { flex: 0 1 120px; }
+.toolbar .tools { flex: 1 1 0; min-width: 0; gap: 2px; }
+.toolbar .tools .btn { padding: 0 7px; gap: 5px; }
+.toolbar .tools .sep { margin: 6px 2px; }
 .tools .btn { height: 32px; padding: 0 10px; background: transparent; border-color: transparent; color: var(--muted); font-size: 12px; }
 .tools .btn:hover { background: var(--panel-3); color: var(--text); }
 .tools .sep { width: 1px; background: var(--line-2); margin: 6px 4px; }
@@ -1219,6 +1243,7 @@ input.tg-input, input.tg-input:focus { flex: 1; min-width: 0; height: 36px; bord
   .hist-grid { grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); overflow: visible; }
   .toolbar { flex-direction: column; align-items: stretch; }
   .tools { justify-content: flex-start; }
+  .toolbar .meta, .toolbar .tools { flex: none; }
   .tools .btn span:not(.icon) { display: none; }
 }
 
@@ -1409,6 +1434,8 @@ body:not(.tagmode) .tb { display: none; }
 .tools .btn.starred { color: var(--accent); }
 .tools .btn.starred svg { fill: currentColor; }
 .tools .btn.saving svg { animation: star-pulse 0.9s ease-in-out infinite; }
+/* 「收藏 / 收藏中 / 已收藏」宽度固定，免得文字一变工具栏就换行、图片跟着缩 */
+#star-btn > span:not(.icon) { min-width: 3em; text-align: left; }
 @keyframes star-pulse { 50% { transform: scale(0.78); opacity: 0.55; } }
 .modal.gal-modal { width: min(980px, 100%); }
 .gal { display: flex; flex-direction: column; gap: 10px; min-height: 0; flex: 1; }

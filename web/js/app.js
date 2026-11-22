@@ -436,6 +436,7 @@ function buildStatic() {
     'sep',
     ['image', '设为底图', () => setBase(cur().blob)],
     ['brush', '局部重绘', () => setBase(cur().blob, true)],
+    ['grid', '变体', varyCurrent, true],
     ['upscale', '放大', upscaleCurrent],
     ['wand', '导演工具', (e) => openDirectorMenu(e.currentTarget)],
     'sep',
@@ -451,7 +452,8 @@ function buildStatic() {
     const b = h('button', { class: 'btn', type: 'button', title: label, onclick: (e) => cur() && fn(e) }, icon(ic, 15), h('span', {}, label));
     if (needParams) b.dataset.needParams = '1';
     if (ic === 'star') b.id = 'star-btn';
-    if (ic === 'upscale' || ic === 'wand') {
+    if (ic === 'grid') b.id = 'vary-btn';
+    if (ic === 'upscale' || ic === 'wand' || ic === 'grid') {
       b.dataset.cost = ic;
       b.append(h('small', { class: 'tool-cost' }));
     }
@@ -1060,14 +1062,20 @@ function baseChanged() {
   updateCost();
 }
 
+/** 把图片缩到能当底图的尺寸（64 的倍数、不超过上限），返回 PNG 和 base64 */
+async function baseImage(blob) {
+  const bmp = await createImageBitmap(blob);
+  const [w0, h0] = [bmp.width, bmp.height];
+  bmp.close();
+  let [w, hh] = [w0, h0];
+  if (w % 64 || hh % 64 || w * hh > BASE_MAX_AREA) [w, hh] = fitDims(w0, h0, Math.min(w0 * h0, BASE_MAX_AREA));
+  const { blob: png, b64 } = await resizeToPng(blob, w, hh);
+  return { png, b64, w, hh };
+}
+
 async function setBase(blob, withMask = false) {
   try {
-    const bmp = await createImageBitmap(blob);
-    const [w0, h0] = [bmp.width, bmp.height];
-    bmp.close();
-    let [w, hh] = [w0, h0];
-    if (w % 64 || hh % 64 || w * hh > BASE_MAX_AREA) [w, hh] = fitDims(w0, h0, Math.min(w0 * h0, BASE_MAX_AREA));
-    const { blob: png, b64 } = await resizeToPng(blob, w, hh);
+    const { png, b64, w, hh } = await baseImage(blob);
     clearBase(false);
     S.base = { b64, url: URL.createObjectURL(png), width: w, height: hh, strength: 0.7, noise: 0, mask: null, maskUrl: null, maskCanvas: null };
     S.width = w;
@@ -1315,19 +1323,19 @@ function generateProblem(src) {
 }
 
 /** 按给定参数生成并存进历史；src 默认是界面上的参数，助手生图时传入批准那一刻冻结的参数 */
-async function generateWith(src, signal) {
-  const R = resolvedState(src);
+async function generateWith(src, signal, opts = {}) {
+  const R = opts.asIs ? src : resolvedState(src);
   const c = N.capsOf(N.modelById(src.modelId));
   const seed = src.seed !== '' ? Number(src.seed) : randomSeed();
   const vibes = c.vibe && src.vibes.length && !(c.charRef && src.charRefs.length) ? await encodeVibes(signal, src) : [];
   const body = N.buildGenerateBody(R, { seed, vibes });
-  setBusyText(body.action === 'infill' ? '局部重绘中' : body.action === 'img2img' ? '图生图中' : '生成中');
+  setBusyText(opts.busy || (body.action === 'infill' ? '局部重绘中' : body.action === 'img2img' ? '图生图中' : '生成中'));
   const blobs = await extractImages(await api.generate(body, signal));
   const params = snapshotParams(R);
   const recs = [];
   for (const [i, blob] of blobs.entries()) {
     const meta = await readNaiMeta(blob);
-    const tool = body.action === 'infill' ? '重绘' : body.action === 'img2img' ? '图生图' : null;
+    const tool = opts.tool || (body.action === 'infill' ? '重绘' : body.action === 'img2img' ? '图生图' : null);
     recs.push(await addRecord(blob, { kind: 'gen', tool, params: { ...params, seed: meta?.seed ?? seed + i } }));
   }
   showView(recs, 0);
@@ -1501,7 +1509,7 @@ function paintView() {
     meta.replaceChildren(h('b', {}, `${rec.width}×${rec.height}`));
     if (rec.tool) meta.append(` · ${rec.tool}`);
     if (p) meta.append(` · ${N.modelById(p.modelId).label} ${N.modelById(p.modelId).sub} · seed ${p.seed}`);
-    meta.title = p?.prompt || '';
+    meta.title = [meta.textContent, p?.prompt].filter(Boolean).join('\n');
   }
   for (const b of $('#tools').querySelectorAll('button')) b.disabled = !rec || (b.dataset.needParams && !rec.params);
   for (const el of $('#history').children) el.classList.toggle('on', el.dataset.id === rec?.id);
@@ -1520,7 +1528,7 @@ async function paintStar() {
   b.classList.toggle('saving', busy);
   if (busy) {
     b.classList.add('starred');
-    label.textContent = '收藏中…';
+    label.textContent = '收藏中';
     b.title = '正在上传到云端图库';
     return;
   }
@@ -1544,6 +1552,7 @@ function toolCosts(r) {
   return {
     upscale: canUpscale(r) ? N.upscaleCost(r.width, r.height) : null,
     director: Object.fromEntries(N.DIRECTOR_TOOLS.map((t) => [t.id, N.directorCost(t.id, r.width, r.height, app.sub)])),
+    vary: r.params ? costInfo(varyState(r, fitBase(r))) : null,
   };
 }
 
@@ -1557,7 +1566,11 @@ function paintToolCosts() {
       b.title = label;
       continue;
     }
-    if (b.dataset.cost === 'upscale') {
+    if (b.dataset.cost === 'grid') {
+      const v = costs.vary;
+      tag.textContent = v ? v.text.replace(/^≈ /, '') : '';
+      b.title = v ? `${label}：用这张图的参数再出 ${VARY.n} 张相似的图，${v.text}（${COST_NOTE}）` : label;
+    } else if (b.dataset.cost === 'upscale') {
       tag.textContent = costText(costs.upscale);
       b.title = `${label}：${costText(costs.upscale)}（${COST_NOTE}）`;
     } else {
@@ -1641,6 +1654,47 @@ async function upscaleCurrent() {
   const ok = await runTask('放大', async (signal) => {
     const bytes = await api.upscale({ image: await blobToB64(r.blob), model: UPSCALE_MODEL, declared_blur_sigma: 0 }, signal);
     await toolResult(r, await extractImages(bytes), '放大', 'upscale');
+  });
+  if (ok) refreshSub();
+}
+
+// 变体：和 NAI 官网一样，用这张图的参数做图生图（强度 0.8、噪声 0.1），一次出 4 张、种子随机
+const VARY = { strength: 0.8, noise: 0.1, n: 4 };
+
+/** 记录太大（比如放大过）时按底图上限缩小后的尺寸 */
+function fitBase(r) {
+  let [w, hh] = [r.width, r.height];
+  if (w % 64 || hh % 64 || w * hh > BASE_MAX_AREA) [w, hh] = fitDims(w, hh, Math.min(w * hh, BASE_MAX_AREA));
+  return { width: w, height: hh, strength: VARY.strength, noise: VARY.noise, mask: null };
+}
+
+function varyState(r, base) {
+  // 记录里存的是实际发出去的参数（随机词已抽好、固定词已拼上），原样用，缺的项拿当前设置补
+  return {
+    ...structuredClone(pick(S, PARAM_KEYS)),
+    ...structuredClone(pick(r.params, PARAM_KEYS)),
+    seed: '',
+    nSamples: VARY.n,
+    width: base?.width ?? r.params.width,
+    height: base?.height ?? r.params.height,
+    base: base || { strength: VARY.strength, noise: VARY.noise, mask: null },
+    charRefs: [],
+    vibes: [],
+  };
+}
+
+async function varyCurrent() {
+  const r = cur();
+  if (!r?.params) return;
+  if (app.busy) {
+    toast('上一个任务还没结束', 'error');
+    return;
+  }
+  const ok = await runTask('变体生成中', async (signal) => {
+    const { b64, w, hh } = await baseImage(r.blob);
+    const src = varyState(r, { b64, width: w, height: hh, strength: VARY.strength, noise: VARY.noise, mask: null });
+    if (!src.prompt.trim() && !src.characters.some((c) => c.enabled && c.prompt.trim())) throw new Error('这张图没有记录提示词，没法做变体');
+    await generateWith(src, signal, { tool: '变体', busy: '变体生成中', asIs: true });
   });
   if (ok) refreshSub();
 }
