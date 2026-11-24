@@ -43,6 +43,7 @@
       <button class="btn ghost small top-gallery top-agent" id="agent-open" type="button" title="生图助手：用大模型帮你写提示词、查 TAG、调参数、看图，批准后出图"></button>
       <button class="btn ghost small top-gallery" id="booru-open" type="button" title="灵感画廊：在 Danbooru 等图片站找图、看 TAG，一键加到提示词"></button>
       <button class="btn ghost small top-gallery" id="gallery-open" type="button" title="我的云端图库：收藏到服务器的图片，换电脑、手机也能看到"></button>
+      <button class="btn ghost small top-gallery" id="comic-open" type="button" title="漫画排版：四格、日漫分镜与长条漫模板，支持多页最多 60 张图"></button>
       <button class="btn ghost small top-gallery" id="ui-switch" type="button" title="切换到新版界面：创作、助手、图库等分成独立页面（随时可以切回来）"></button>
       <div class="user">
         <span class="avatar" id="user-avatar"></span>
@@ -147,6 +148,10 @@
             <span><b>透明背景</b><small>输出带透明通道的 PNG</small></span>
             <input type="checkbox" class="switch" data-key="transparent">
           </label>
+          <label class="switch-row">
+            <span><b>流式生图（实时预览）</b><small>开启：边画边看去噪过程；关闭：使用传统整图生成</small></span>
+            <input type="checkbox" class="switch" data-key="streamPreview">
+          </label>
         </section>
       </div>
 
@@ -154,6 +159,9 @@
         <button class="btn gen" id="generate" type="button">
           <span class="gen-label" id="gen-label">生成</span>
           <span class="cost" id="cost"></span>
+        </button>
+        <button class="btn stream-btn" id="stream-toggle" type="button" title="流式生图开关：开启后实时预览去噪过程，关闭则用传统整图生成">
+          <span class="st-dot"></span><span class="st-lbl">流式</span>
         </button>
         <button class="btn queue-btn" id="queue-btn" type="button" title="批量任务：把当前设置排队生成多次">
           <span class="q-ic"></span><span class="q-badge"></span>
@@ -170,10 +178,17 @@
           <p class="faint">把图片拖进来或粘贴，可以读取 NAI 参数，或设为底图 / 参考图</p>
         </div>
         <img id="view-img" alt="" hidden>
+        <img id="live-img" class="live-img" alt="" hidden>
         <div class="busy" id="busy" hidden>
           <div class="ring"></div>
-          <div class="busy-text" id="busy-text">生成中</div>
-          <div class="mono faint" id="busy-time">0.0s</div>
+          <div class="busy-body">
+            <div class="busy-top">
+              <div class="busy-text" id="busy-text">生成中</div>
+              <div class="mono faint" id="busy-time">0.0s</div>
+            </div>
+            <div class="busy-bar" id="busy-bar" hidden><i id="busy-prog"></i></div>
+          </div>
+          <button class="btn ghost small" id="busy-preview" type="button" hidden>看预览</button>
           <button class="btn ghost small" id="busy-cancel" type="button">取消</button>
         </div>
         <div class="drop-hint" id="drop-hint" hidden><div>松开读取这张图片</div></div>
@@ -192,6 +207,10 @@
           <button class="icon-btn" id="hist-select" type="button" title="多选：批量下载 / 删除"></button>
           <button class="icon-btn" id="hist-clear" type="button" title="清空我的历史"></button>
         </div>
+      </div>
+      <div class="hist-filter">
+        <input id="hist-search" type="search" placeholder="搜提示词、角色、种子…" spellcheck="false" autocomplete="off">
+        <div class="hist-chips" id="hist-filters"></div>
       </div>
       <div class="hist-bar" id="hist-bar" hidden></div>
       <div class="hist-grid" id="history"></div>

@@ -71,6 +71,8 @@ const ICONS = {
   play: '<path d="M7 4.5v15l12.5-7.5z"/>',
   pause: '<path d="M8 5v14M16 5v14"/>',
   more: '<circle cx="5" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="19" cy="12" r="1.3" fill="currentColor"/>',
+  share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4"/><path d="m15.4 6.5-6.8 4"/>',
+  comic: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 10.5h18"/><path d="M12.5 10.5v10.5"/>',
 };
 
 export function icon(name, size = 16) {
@@ -389,11 +391,12 @@ export function zipFiles(files) {
 let dbPromise;
 function db() {
   dbPromise ||= new Promise((resolve, reject) => {
-    const req = indexedDB.open('nai-studio', 1);
+    const req = indexedDB.open('nai-studio', 2);
     req.onupgradeneeded = () => {
       const d = req.result;
-      d.createObjectStore('images', { keyPath: 'id' });
-      d.createObjectStore('vibes');
+      if (!d.objectStoreNames.contains('images')) d.createObjectStore('images', { keyPath: 'id' });
+      if (!d.objectStoreNames.contains('vibes')) d.createObjectStore('vibes');
+      if (!d.objectStoreNames.contains('refs')) d.createObjectStore('refs');
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -420,6 +423,8 @@ export const store = {
   },
   getVibe: (key) => tx('vibes', 'readonly', (s) => s.get(key)),
   putVibe: (key, val) => tx('vibes', 'readwrite', (s) => s.put(val, key)),
+  getRef: (key) => tx('refs', 'readonly', (s) => s.get(key)),
+  putRef: (key, val) => tx('refs', 'readwrite', (s) => s.put(val, key)),
 };
 
 // ---------- 杂项 ----------

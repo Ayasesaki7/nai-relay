@@ -75,6 +75,11 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 if 'publishers/google/models' in u.path and not u.path.endswith('streamGenerateContent'):
                     return httpx.Response(200, json={'publisherModels': [{'name': 'publishers/google/models/gemini-2.5-pro'},
                                                                          {'name': 'publishers/google/models/imagen-4'}]})
+                contents = json.loads(req.content)['contents']
+                mixed_results = any(any('functionResponse' in p for p in turn['parts'])
+                                    and any('text' in p or 'inlineData' in p for p in turn['parts']) for turn in contents)
+                if contents[-1]['role'] == 'model' or mixed_results:
+                    return httpx.Response(400, json={'error': {'message': 'Requests ending with a model turn are not supported.'}})
                 return httpx.Response(200, content=sse(
                     {'candidates': [{'content': {'role': 'model', 'parts': [{'text': '先看看', 'thought': True}]}}]},
                     {'candidates': [{'content': {'role': 'model', 'parts': [{'text': '我来查'}]}}]},
@@ -108,7 +113,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         return await self.client.post('/proxy/agent/connections', json=body, headers=self.h(who))
 
     async def chat(self, key, conn, messages=None, **extra):
-        body = {'conn': conn, 'system': '你是助手', 'messages': messages or [{'role': 'user', 'text': '你好'}],
+        body = {'conn': conn, 'system': '你是助手', 'unlock': False,
+                'messages': messages or [{'role': 'user', 'text': '你好'}],
                 'tools': [{'name': 'search_tags', 'description': '查 TAG', 'parameters': {'type': 'object', 'properties': {'query': {'type': 'string'}},
                                                                                      'required': ['query'], 'additionalProperties': False}}], **extra}
         r = await self.client.post('/proxy/agent/chat', json=body, headers=self.h(key))
@@ -198,6 +204,25 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         # 管理员可以用 http（本机测试用）
         r = await self.add(OWNER, preset='openai', key='k' * 20, base_url='http://127.0.0.1:9/v1', model='x')
         self.assertEqual(r.status_code, 200, r.text)
+
+    async def test_unlock_layers_are_injected_by_default(self):
+        if getattr(a.unlock, 'has_private', True) is False:
+            self.skipTest('private unlock module not present')
+        cid = (await self.add(MEMBER, preset='deepseek', key=DS_KEY)).json()['id']
+        body = {'conn': cid, 'system': '你是助手', 'messages': [{'role': 'user', 'text': '你好'}], 'tools': []}
+        r = await self.client.post('/proxy/agent/chat', json=body, headers=self.h(MEMBER))
+        self.assertEqual(r.status_code, 200, r.text)
+        sent = json.dumps(json.loads(self.calls[-1].content)['messages'], ensure_ascii=False)
+        self.assertGreater(len(sent), 200)
+
+    async def test_unlock_can_be_switched_off(self):
+        cid = (await self.add(MEMBER, preset='deepseek', key=DS_KEY)).json()['id']
+        body = {'conn': cid, 'system': '你是助手', 'unlock': False,
+                'messages': [{'role': 'user', 'text': '你好'}], 'tools': []}
+        r = await self.client.post('/proxy/agent/chat', json=body, headers=self.h(MEMBER))
+        self.assertEqual(r.status_code, 200, r.text)
+        sent = json.loads(self.calls[-1].content)['messages'][0]['content']
+        self.assertEqual(sent, '你是助手')
 
     async def test_openai_stream_and_request_format(self):
         cid = (await self.add(MEMBER, preset='deepseek', key=DS_KEY)).json()['id']
@@ -304,10 +329,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                                        '/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse')
         body = json.loads(req.content)
         self.assertEqual(body['systemInstruction'], {'parts': [{'text': '你是助手'}]})
-        self.assertEqual([x['role'] for x in body['contents']], ['user', 'model', 'user'])
+        self.assertEqual([x['role'] for x in body['contents']], ['user', 'model', 'user', 'user'])
         self.assertEqual(body['contents'][1]['parts'][0], {'functionCall': {'name': 'search_tags', 'args': {'query': 'cat'}}, 'thoughtSignature': 'OLD'})
         self.assertEqual(body['contents'][2]['parts'][0]['functionResponse'], {'name': 'search_tags', 'response': {'result': '[]'}})
-        self.assertEqual(body['contents'][2]['parts'][1], {'inlineData': {'mimeType': 'image/jpeg', 'data': 'AA=='}})
+        self.assertEqual(body['contents'][3]['parts'][1], {'inlineData': {'mimeType': 'image/jpeg', 'data': 'AA=='}})
         params = body['tools'][0]['functionDeclarations'][0]['parameters']
         self.assertEqual(params, {'type': 'OBJECT', 'properties': {'query': {'type': 'STRING'}}, 'required': ['query']})  # 去掉 additionalProperties
         # token 缓存：第二次不再登录
@@ -315,6 +340,64 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.token_requests, 1)
         r = await self.client.get(f'/proxy/agent/connections/{c["id"]}/models', headers=self.h(MEMBER))
         self.assertEqual(r.json(), {'items': ['gemini-2.5-pro']})
+
+    async def test_vertex_tool_results_stay_separate_from_user_followups(self):
+        r = await self.add(MEMBER, preset='vertex', auth='key', key='AQ.express-synthetic', model='gemini-3-pro-preview')
+        messages = [
+            {'role': 'user', 'text': '查两个词'},
+            {'role': 'assistant', 'calls': [
+                {'id': 'c1', 'name': 'search_tags', 'args': {'query': 'cat'}, 'sig': 'SIG1'},
+                {'id': 'c2', 'name': 'search_tags', 'args': {'query': 'dog'}}]},
+            {'role': 'tool', 'id': 'c1', 'result': 'cat result', 'images': [{'mime': 'image/jpeg', 'data': 'AA=='}]},
+            {'role': 'tool', 'id': 'c2', 'result': 'dog result'},
+            {'role': 'user', 'text': '继续'},
+            {'role': 'user', 'text': '请总结'},
+        ]
+        response, events = await self.chat(MEMBER, r.json()['id'], messages)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(events[-1]['t'], 'done')
+        contents = json.loads(self.calls[-1].content)['contents']
+        self.assertEqual([turn['role'] for turn in contents], ['user', 'model', 'user', 'user'])
+        results = contents[2]['parts']
+        self.assertEqual([p['functionResponse']['response']['result'] for p in results if 'functionResponse' in p],
+                         ['cat result', 'dog result'])
+        self.assertFalse(any('inlineData' in p for p in results))
+        self.assertFalse(any('text' in p for p in results))
+        self.assertEqual(contents[3]['parts'][1:], [
+            {'inlineData': {'mimeType': 'image/jpeg', 'data': 'AA=='}}, {'text': '继续'}, {'text': '请总结'}])
+        self.assertEqual(contents[1]['parts'][0]['thoughtSignature'], 'SIG1')
+
+    async def test_vertex_generated_image_review_and_next_tool_batch(self):
+        r = await self.add(MEMBER, preset='vertex', auth='key', key='AQ.express-synthetic', model='gemini-3-pro-preview')
+        messages = [
+            {'role': 'user', 'text': '生成后检查结果'},
+            {'role': 'assistant', 'calls': [{'id': 'gen', 'name': 'generate_image', 'args': {}, 'sig': 'GEN_SIG'}]},
+            {'role': 'tool', 'id': 'gen', 'result': '{"approved":true,"results":[{"id":"saved-image"}]}'},
+            {'role': 'assistant', 'calls': [
+                {'id': 'view', 'name': 'view_image', 'args': {'id': 'saved-image'}, 'sig': 'VIEW_SIG'},
+                {'id': 'inspect', 'name': 'inspect_creation', 'args': {}}]},
+            {'role': 'tool', 'id': 'view', 'result': '{"ok":true}', 'images': [{'mime': 'image/jpeg', 'data': 'AA=='}]},
+            {'role': 'tool', 'id': 'inspect', 'result': '{"model":"test"}'},
+            {'role': 'assistant', 'calls': [{'id': 'second', 'name': 'search_tags', 'args': {'query': 'cat'}}]},
+            {'role': 'tool', 'id': 'second', 'result': '[]'},
+        ]
+        response, events = await self.chat(MEMBER, r.json()['id'], messages)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(events[-1]['t'], 'done')
+        contents = json.loads(self.calls[-1].content)['contents']
+        self.assertEqual([turn['role'] for turn in contents], ['user', 'model', 'user', 'model', 'user', 'user', 'model', 'user'])
+        self.assertEqual([p['functionResponse']['name'] for p in contents[4]['parts']], ['view_image', 'inspect_creation'])
+        self.assertEqual(contents[5]['parts'][1], {'inlineData': {'mimeType': 'image/jpeg', 'data': 'AA=='}})
+        self.assertEqual(contents[3]['parts'][0]['thoughtSignature'], 'VIEW_SIG')
+        self.assertEqual(contents[7]['parts'][0]['functionResponse']['name'], 'search_tags')
+
+    async def test_vertex_ignores_empty_assistant_placeholder(self):
+        r = await self.add(MEMBER, preset='vertex', auth='key', key='AQ.express-synthetic', model='gemini-3-pro-preview')
+        messages = [{'role': 'user', 'text': '你好'}, {'role': 'assistant', 'text': '', 'reasoning': '尚未输出正文'}]
+        response, events = await self.chat(MEMBER, r.json()['id'], messages)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(events[-1]['t'], 'done')
+        self.assertEqual(json.loads(self.calls[-1].content)['contents'], [{'role': 'user', 'parts': [{'text': '你好'}]}])
 
     async def test_vertex_express_key_and_global(self):
         r = await self.add(MEMBER, preset='vertex', auth='key', key='AQ.express-synthetic', model='gemini-3-pro-preview')
@@ -395,6 +478,38 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         # 管理员自己不会再收到一份
         r = await self.client.get('/proxy/agent/skills', headers=self.h(OWNER))
         self.assertEqual(r.json()['items'], [])
+
+    async def test_openai_guide_merges_user_turns_and_requests_usage(self):
+        img = {'mime': 'image/jpeg', 'data': 'AA=='}
+        msgs = [
+            {'role': 'user', 'text': '看图'},
+            {'role': 'assistant', 'text': '', 'calls': [{'id': 'c1', 'name': 'view_image', 'args': {'id': '1'}}]},
+            {'role': 'tool', 'id': 'c1', 'name': 'view_image', 'result': '{"ok":true}', 'images': [img]},
+            {'role': 'user', 'text': '引导：改成夜景'},
+            {'role': 'user', 'text': '再加月亮'},
+        ]
+        body = a.to_openai('系统', msgs, [], 'gpt-4o', deepseek=False)
+        self.assertEqual(body['stream_options'], {'include_usage': True})
+        # 工具返回的图片与紧跟的用户引导消息应合并为同一条 user，不产生连续两条 user
+        roles = [x['role'] for x in body['messages']]
+        self.assertEqual(roles, ['system', 'user', 'assistant', 'tool', 'user'])
+        last_parts = body['messages'][-1]['content']
+        self.assertIsInstance(last_parts, list)
+        self.assertEqual(sum(1 for p in last_parts if p.get('type') == 'image_url'), 1)
+        texts = [p['text'] for p in last_parts if p.get('type') == 'text']
+        self.assertTrue(any('引导：改成夜景' in t for t in texts))
+        self.assertTrue(any('再加月亮' in t for t in texts))
+
+    async def test_max_images_24_and_chat_id_accepted(self):
+        cid = (await self.add(MEMBER, preset='deepseek', key=DS_KEY)).json()['id']
+        # 单次最多 24 张图放行，25 张拦截
+        ok24 = [{'role': 'user', 'text': '图', 'images': [{'mime': 'image/png', 'data': 'AA=='}] * 24}]
+        r, ev = await self.chat(MEMBER, cid, ok24, chat_id='chat_test_1')
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(ev[-1]['t'], 'done')
+        bad25 = [{'role': 'user', 'text': '图', 'images': [{'mime': 'image/png', 'data': 'AA=='}] * 25}]
+        r2, _ = await self.chat(MEMBER, cid, bad25, chat_id='chat_test_1')
+        self.assertEqual(r2.status_code, 400)
 
 
 if __name__ == '__main__':

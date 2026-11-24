@@ -14,6 +14,7 @@ const PAGES = {
   agent: { title: '助手', icon: 'sparkles', sub: '让大模型帮你写提示词、查 TAG、调参数，批准后出图' },
   booru: { title: '灵感', icon: 'compass', sub: '在图片站找图、看 TAG，一键加到提示词' },
   gallery: { title: '图库', icon: 'cloud', sub: '收藏到服务器的图片，换设备也能看到' },
+  comic: { title: '漫画', icon: 'comic', sub: '四格、日漫分镜、斜切格与自由长条漫，支持多页与最多 60 张图' },
   assets: { title: '素材', icon: 'layers', sub: '常用的角色参考、氛围参考图' },
   library: { title: '词库', icon: 'book', sub: '收藏的词、固定词、提示词快照' },
 };

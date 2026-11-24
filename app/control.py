@@ -71,10 +71,49 @@ class ControlStore:
         with self._lock:
             return self._data['upstream_token']
 
+    def gelbooru_auth(self):
+        with self._lock:
+            saved = (self._data or {}).get('gelbooru')
+            if isinstance(saved, dict) and saved.get('api_key') and saved.get('user_id'):
+                return {'api_key': saved['api_key'], 'user_id': saved['user_id']}
+        key = os.environ.get('GELBOORU_API_KEY', '').strip()
+        user = os.environ.get('GELBOORU_USER_ID', '').strip()
+        return {'api_key': key, 'user_id': user} if key and user else None
+
+    def gelbooru_summary(self):
+        with self._lock:
+            saved = (self._data or {}).get('gelbooru')
+            if isinstance(saved, dict) and saved.get('api_key') and saved.get('user_id'):
+                return {'configured': True, 'source': 'panel', 'user_id': saved['user_id'],
+                        'key_masked': masked(saved['api_key'])}
+        key = os.environ.get('GELBOORU_API_KEY', '').strip()
+        user = os.environ.get('GELBOORU_USER_ID', '').strip()
+        if key and user:
+            return {'configured': True, 'source': 'env', 'user_id': user, 'key_masked': masked(key)}
+        return {'configured': False, 'source': None, 'user_id': None, 'key_masked': None}
+
+    def set_gelbooru(self, user_id, api_key):
+        with self._lock:
+            data = copy.deepcopy(self._data)
+            uid = (user_id or '').strip() if isinstance(user_id, str) else ''
+            key = (api_key or '').strip() if isinstance(api_key, str) else ''
+            if not uid and not key:
+                data.pop('gelbooru', None)
+            else:
+                if not re.fullmatch(r'[A-Za-z0-9_-]{1,40}', uid):
+                    raise ValueError('User ID 格式不对（一般为纯数字）')
+                if not re.fullmatch(r'[A-Za-z0-9_-]{8,256}', key):
+                    raise ValueError('API Key 格式不对（需为 8–256 位字母、数字、下划线或短横线）')
+                data['gelbooru'] = {'user_id': uid, 'api_key': key, 'updated_at': now()}
+            data['revision'] += 1
+            self._commit(data)
+            return self.gelbooru_summary()
+
     def summary(self):
         with self._lock:
             return dict(revision=self._data['revision'], upstream=masked(self._data['upstream_token']),
-                        subscription=copy.deepcopy(self._data['subscription']), keys=[
+                        subscription=copy.deepcopy(self._data['subscription']),
+                        gelbooru=self.gelbooru_summary(), keys=[
                             {**{k: r[k] for k in ['id', 'name', 'enabled', 'owner', 'created_at']}, 'masked': masked(r['key'])}
                             for r in self._data['keys']])
 

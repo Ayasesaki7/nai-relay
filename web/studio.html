@@ -33,6 +33,7 @@
         <button type="button" class="st-nav" data-nav="agent" title="和大模型对话，让它帮你改提示词、出图"><span class="st-ic" data-icon="agent"></span><span>助手</span></button>
         <button type="button" class="st-nav" data-nav="booru" title="在 Danbooru 等图片站找图、看 TAG"><span class="st-ic" data-icon="booru"></span><span>灵感</span></button>
         <button type="button" class="st-nav" data-nav="gallery" title="收藏到服务器的图片"><span class="st-ic" data-icon="gallery"></span><span>图库</span></button>
+        <button type="button" class="st-nav" data-nav="comic" title="漫画分镜模板排版，支持多页与长条漫（最多 60 张图）"><span class="st-ic" data-icon="comic"></span><span>漫画</span></button>
         <button type="button" class="st-nav" data-nav="assets" title="常用的角色参考、氛围参考图"><span class="st-ic" data-icon="assets"></span><span>素材</span></button>
         <button type="button" class="st-nav" data-nav="library" title="收藏的词、固定词、快照"><span class="st-ic" data-icon="library"></span><span>词库</span></button>
       </div>
@@ -68,6 +69,7 @@
         <button id="agent-open" type="button" hidden></button>
         <button id="booru-open" type="button" hidden></button>
         <button id="gallery-open" type="button" hidden></button>
+        <button id="comic-open" type="button" hidden></button>
       </header>
 
       <main class="layout st-work">
@@ -164,6 +166,10 @@
                 <span><b>透明背景</b><small>输出带透明通道的 PNG</small></span>
                 <input type="checkbox" class="switch" data-key="transparent">
               </label>
+              <label class="switch-row">
+                <span><b>流式生图（实时预览）</b><small>开启：边画边看去噪过程；关闭：使用传统整图生成</small></span>
+                <input type="checkbox" class="switch" data-key="streamPreview">
+              </label>
             </section>
           </div>
 
@@ -171,6 +177,9 @@
             <button class="btn gen" id="generate" type="button">
               <span class="gen-label" id="gen-label">生成</span>
               <span class="cost" id="cost"></span>
+            </button>
+            <button class="btn stream-btn" id="stream-toggle" type="button" title="流式生图开关：开启后实时预览去噪过程，关闭则用传统整图生成">
+              <span class="st-dot"></span><span class="st-lbl">流式</span>
             </button>
             <button class="btn queue-btn" id="queue-btn" type="button" title="批量任务：把当前设置排队生成多次">
               <span class="q-ic"></span><span class="q-badge"></span>
@@ -189,10 +198,17 @@
               <p class="faint">把图片拖进来或粘贴，可以读取 NAI 参数，或设为底图 / 参考图</p>
             </div>
             <img id="view-img" alt="" hidden>
+            <img id="live-img" class="live-img" alt="" hidden>
             <div class="busy" id="busy" hidden>
               <div class="ring"></div>
-              <div class="busy-text" id="busy-text">生成中</div>
-              <div class="mono faint" id="busy-time">0.0s</div>
+              <div class="busy-body">
+                <div class="busy-top">
+                  <div class="busy-text" id="busy-text">生成中</div>
+                  <div class="mono faint" id="busy-time">0.0s</div>
+                </div>
+                <div class="busy-bar" id="busy-bar" hidden><i id="busy-prog"></i></div>
+              </div>
+              <button class="btn ghost small" id="busy-preview" type="button" hidden>看预览</button>
               <button class="btn ghost small" id="busy-cancel" type="button">取消</button>
             </div>
             <div class="drop-hint" id="drop-hint" hidden><div>松开读取这张图片</div></div>
@@ -212,6 +228,10 @@
               <button class="icon-btn" id="hist-clear" type="button" title="清空我的历史"></button>
             </div>
           </div>
+          <div class="hist-filter">
+            <input id="hist-search" type="search" placeholder="搜提示词、角色、种子…" spellcheck="false" autocomplete="off">
+            <div class="hist-chips" id="hist-filters"></div>
+          </div>
           <div class="hist-bar" id="hist-bar" hidden></div>
           <div class="hist-grid" id="history"></div>
           <div class="hist-empty faint" id="hist-empty">生成的图片会保存在这个浏览器里</div>
@@ -220,6 +240,7 @@
 
       <section class="st-page" data-page="booru" hidden></section>
       <section class="st-page" data-page="gallery" hidden></section>
+      <section class="st-page" data-page="comic" hidden></section>
       <section class="st-page" data-page="assets" hidden></section>
       <section class="st-page" data-page="library" hidden></section>
     </div>

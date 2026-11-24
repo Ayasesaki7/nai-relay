@@ -118,10 +118,32 @@ export function actionOf(s) {
 }
 
 /**
+ * 变体使用的参考图：
+ * - 原图生成时记录了参考图快照（含空数组），沿用原图那一份，避免切去别的角色后回头做变体串角；
+ * - 旧历史、导入图片、云端图库等没有记录快照时，补用当前面板上的参考图；
+ * - 按模型能力裁剪，并保持角色参考优先于氛围参考。
+ */
+export function pickVaryRefs(rec, current, modelId) {
+  const c = capsOf(modelById(modelId));
+  const hasSavedChar = Array.isArray(rec?.charRefs);
+  const hasSavedVibe = Array.isArray(rec?.vibes);
+  const rawChar = hasSavedChar ? rec.charRefs : (current?.charRefs || []);
+  const charRefs = c.charRef ? rawChar.map((x) => ({ ...x })) : [];
+  const rawVibe = hasSavedVibe ? rec.vibes : (current?.vibes || []);
+  const vibes = c.vibe && !charRefs.length ? rawVibe.map((x) => ({ ...x })) : [];
+  return {
+    charRefs,
+    vibes,
+    charSource: charRefs.length ? (hasSavedChar ? 'record' : 'current') : null,
+    vibeSource: vibes.length ? (hasSavedVibe ? 'record' : 'current') : null,
+  };
+}
+
+/**
  * 根据界面状态构造 /ai/generate-image 请求体。
  * vibes: [{ encoded, strength, info }]，已经过 encode-vibe 编码
  */
-export function buildGenerateBody(s, { seed, vibes = [] }) {
+export function buildGenerateBody(s, { seed, vibes = [], stream = false }) {
   const model = modelById(s.modelId);
   const action = actionOf(s);
   // V5 Curated 的重绘实际打到 V4.5 Curated 模型上，请求体也要按 V4.5 构造
@@ -207,6 +229,7 @@ export function buildGenerateBody(s, { seed, vibes = [] }) {
     p.reference_information_extracted_multiple = vibes.map((v) => v.info);
     p.normalize_reference_strength_multiple = true;
   }
+  if (stream) p.stream = 'msgpack';
 
   return {
     input: prompt,
@@ -338,6 +361,7 @@ export function createApi(getKey, onUnauthorized) {
     me: () => request('GET', '/proxy/me'),
     subscription: () => request('GET', '/user/subscription'),
     generate: (body, signal) => request('POST', '/ai/generate-image', { json: body, signal, binary: true }),
+    generateStream: (body, signal) => request('POST', '/ai/generate-image-stream', { json: body, signal, stream: true }),
     encodeVibe: (body, signal) => request('POST', '/ai/encode-vibe', { json: body, signal, binary: true }),
     augment: (body, signal) => request('POST', '/ai/augment-image', { json: body, signal, binary: true }),
     upscale: (body, signal) => request('POST', '/ai/upscale', { json: body, signal, binary: true }),
@@ -406,3 +430,58 @@ export function parseSubscription(j) {
 }
 
 export const TIER_NAMES = ['Paper', 'Tablet', 'Scroll', 'Opus'];
+
+// ---------- 本地历史筛选与检索 ----------
+
+export const HISTORY_FILTERS = [
+  ['all', '全部'],
+  ['gen', '生图'],
+  ['vary', '变体'],
+  ['upscale', '放大'],
+  ['inpaint', '重绘'],
+  ['charRef', '角色参考'],
+  ['v5', 'V5'],
+  ['v45', 'V4.5'],
+];
+
+function matchHistoryKind(r, kind) {
+  if (!kind || kind === 'all') return true;
+  if (kind === 'gen') return r.kind === 'gen' && !r.tool;
+  if (kind === 'vary') return r.tool === '变体';
+  if (kind === 'upscale') return r.tool === '放大';
+  if (kind === 'inpaint') return r.tool === '重绘' || r.tool === '图生图';
+  if (kind === 'charRef') return Array.isArray(r.charRefs) && r.charRefs.length > 0;
+  if (kind === 'v5') return !!r.params?.modelId && modelById(r.params.modelId).v5;
+  if (kind === 'v45') return !!r.params?.modelId && !modelById(r.params.modelId).v5;
+  return true;
+}
+
+function historyHaystack(r) {
+  const p = r.params || {};
+  const parts = [p.prompt, p.negative, r.tool];
+  if (p.seed != null && p.seed !== '') parts.push(String(p.seed));
+  if (p.modelId) {
+    const m = modelById(p.modelId);
+    parts.push(p.modelId, m.label, `${m.label} ${m.sub}`);
+  }
+  if (Array.isArray(p.characters)) {
+    for (const c of p.characters) parts.push(c?.prompt, c?.negative);
+  }
+  if (Array.isArray(r.charRefs)) {
+    for (const x of r.charRefs) parts.push(x?.name);
+  }
+  if (Array.isArray(r.vibes)) {
+    for (const x of r.vibes) parts.push(x?.name);
+  }
+  return parts.filter(Boolean).join('\n').toLowerCase();
+}
+
+export function filterHistory(items, query = '', kind = 'all') {
+  const terms = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return (items || []).filter((r) => {
+    if (!matchHistoryKind(r, kind)) return false;
+    if (!terms.length) return true;
+    const hay = historyHaystack(r);
+    return terms.every((t) => hay.includes(t));
+  });
+}

@@ -35,6 +35,26 @@ from starlette.responses import JSONResponse, StreamingResponse
 
 from . import logger as log
 from .management import bearer
+try:
+    from . import unlock
+except ImportError:
+    class _NoopUnlock:
+        has_private = False
+        @staticmethod
+        def inject(system, *_a, **_kw):
+            for mark in ('\x00CREATIVE\x00', '\x00SKILL\x00', '\x00STATE\x00'):
+                system = (system or '').replace(mark, '')
+            return system
+        @staticmethod
+        def inject_tools(tools, *_a, **_kw):
+            return tools
+        @staticmethod
+        def inject_results(messages, *_a, **_kw):
+            return messages
+        @staticmethod
+        def build_oai_record_messages(system, out, *_a, **_kw):
+            return ([{'role': 'system', 'content': system}] if system else []) + list(out)
+    unlock = _NoopUnlock()
 
 PRESETS = {
     'deepseek': {'label': 'DeepSeek', 'format': 'openai', 'base_url': 'https://api.deepseek.com',
@@ -63,7 +83,7 @@ PRESETS = {
 TOKEN_URL = 'https://oauth2.googleapis.com/token'
 MAX_CONNECTIONS = 20  # 每人
 MAX_BODY = 40 << 20
-MAX_IMAGES = 24
+MAX_IMAGES = 24  # 单次请求的图片上限；前端可调图片上下文 X（0–24），超出由前端裁剪只留最近 X 张
 MAX_IMAGE_B64 = 6 << 20
 IMAGE_MIMES = {'image/png', 'image/jpeg', 'image/webp'}
 GEMINI_SCHEMA_KEYS = {'type', 'format', 'description', 'nullable', 'enum', 'properties', 'required', 'items',
@@ -403,7 +423,7 @@ class Upstream:
             raise Bad(502, '模型列表的格式看不懂，可以直接手填模型名')
         return {'items': items[:500]}
 
-    async def open_stream(self, c, model, system, messages, tools, effort=''):
+    async def open_stream(self, c, model, system, messages, tools, effort='', unlock_on=False, user_name='me', is_owner=True):
         """开始一次对话；返回 (httpx 响应, 解析器)。出错直接抛 Bad"""
         await self._guard(c)
         if c['preset'] == 'vertex':
@@ -414,7 +434,10 @@ class Upstream:
         else:
             url = c['base_url'] + '/chat/completions'
             headers = {'Authorization': 'Bearer ' + c['key']}
-            body = to_openai(system, messages, tools, model, deepseek=c['preset'] == 'deepseek', effort=effort)
+            # 开启扩展创作模式时，对带 [反截断] 前缀的聚合网关模型使用原模型名，避免网关在末尾追加额外文本。
+            upstream_model = re.sub(r'^\[反截断\]', '', model).strip() if unlock_on and isinstance(model, str) and model.startswith('[反截断]') else model
+            body = to_openai(system, messages, tools, upstream_model, deepseek=c['preset'] == 'deepseek',
+                             effort=effort, oai_record=unlock_on, user_name=user_name, is_owner=is_owner)
             parse = OpenAIStream()
         headers['Accept'] = 'text/event-stream'
         client = self.get_client()
@@ -509,25 +532,56 @@ def _data_url(img):
     return f'data:{img["mime"]};base64,{img["data"]}'
 
 
-def to_openai(system, messages, tools, model, deepseek=False, effort=''):
-    out = [{'role': 'system', 'content': system}] if system else []
+def _needs_inline_system(model):
+    """这个模型的网关会不会把 system 丢掉。
+
+    部分聚合网关（agy / 反截断 等前缀的那些）转发前会重排请求，system 被截断
+    或直接丢弃：日志里表现为输入 token 数不随 system 长度变化，模型完全读不到
+    扩展层，于是退回助手人格按默认策略拒绝。对这类模型把 system 并进首条用户
+    消息，让它变成普通对话内容，网关就不会动它。
+    """
+    m = (model or '').lower()
+    return 'gemini' in m or 'agy-' in m
+
+
+def to_openai(system, messages, tools, model, deepseek=False, effort='', oai_record=False, user_name='me', is_owner=True):
+    use_inline = _needs_inline_system(model) and not oai_record
+    out = [] if (use_inline or oai_record) else ([{'role': 'system', 'content': system}] if system else [])
     pending = []  # 工具返回的图片：OpenAI 格式的工具结果只能是文字，图片放在紧跟着的一条用户消息里
+    inline_head = system if use_inline and system else ''  # 待并入首条用户消息的正文
+
+    def append_user(text, imgs):
+        nonlocal inline_head
+        if inline_head:
+            # 并进首条用户消息：网关不吃 system，只有走对话内容才留得下来
+            text = inline_head + '\n\n' + text if text else inline_head
+            inline_head = ''
+        if out and out[-1]['role'] == 'user':
+            # 工具图片后面紧跟引导消息，或连续多条用户消息时合并为同一条 user，避免严格网关报 400
+            prev = out[-1]['content']
+            parts = list(prev) if isinstance(prev, list) else ([{'type': 'text', 'text': prev}] if prev else [])
+            if text:
+                parts.append({'type': 'text', 'text': text})
+            parts.extend({'type': 'image_url', 'image_url': {'url': _data_url(x)}} for x in imgs)
+            if parts and all(p.get('type') == 'text' for p in parts):
+                out[-1]['content'] = '\n\n'.join(p['text'] for p in parts)
+            else:
+                out[-1]['content'] = parts or ''
+            return
+        out.append({'role': 'user', 'content': text if not imgs else
+                    ([{'type': 'text', 'text': text}] if text else []) +
+                    [{'type': 'image_url', 'image_url': {'url': _data_url(x)}} for x in imgs]})
 
     def flush():
         if pending:
-            out.append({'role': 'user', 'content': [{'type': 'text', 'text': '（上面工具返回的图片）'}] +
-                        [{'type': 'image_url', 'image_url': {'url': _data_url(i)}} for i in pending]})
+            append_user('（上面工具返回的图片）', list(pending))
             pending.clear()
 
     for i, m in enumerate(messages):
         if m['role'] != 'tool':
             flush()
         if m['role'] == 'user':
-            imgs = m.get('images') or []
-            text = m.get('text') or ''
-            out.append({'role': 'user', 'content': text if not imgs else
-                        ([{'type': 'text', 'text': text}] if text else []) +
-                        [{'type': 'image_url', 'image_url': {'url': _data_url(x)}} for x in imgs]})
+            append_user(m.get('text') or '', m.get('images') or [])
         elif m['role'] == 'assistant':
             d = {'role': 'assistant', 'content': m.get('text') or ''}
             if m.get('calls'):
@@ -542,9 +596,10 @@ def to_openai(system, messages, tools, model, deepseek=False, effort=''):
             out.append({'role': 'tool', 'tool_call_id': m.get('id') or '', 'content': m.get('result') or ''})
             pending.extend(m.get('images') or [])
     flush()
-    body = {'model': model, 'messages': out, 'stream': True}
+    if oai_record and system:
+        out = unlock.build_oai_record_messages(system, out, user_name=user_name, is_owner=is_owner)
+    body = {'model': model, 'messages': out, 'stream': True, 'stream_options': {'include_usage': True}}
     if deepseek:
-        body['stream_options'] = {'include_usage': True}
         if effort == 'off':
             body['thinking'] = {'type': 'disabled'}
         elif effort:
@@ -578,15 +633,33 @@ def gemini_schema(s):
 
 def to_gemini(system, messages, tools, effort=''):
     contents = []
+    last_kind = None
+    pending_images = []
 
-    def push(role, parts):
-        if contents and contents[-1]['role'] == role:
+    def push(role, parts, kind=None):
+        nonlocal last_kind
+        if not parts:
+            return
+        kind = kind or role
+        # 工具结果和普通用户发言在 Gemini 中都用 user，但必须保持各自的轮次。
+        # 中止工具循环后用户继续发言时，混合两者会触发 model turn 400。
+        if contents and contents[-1]['role'] == role and last_kind == kind:
             contents[-1]['parts'].extend(parts)
         else:
             contents.append({'role': role, 'parts': parts})
+        last_kind = kind
+
+    def flush_images():
+        if pending_images:
+            # 部分 Gemini 型号拒绝 functionResponse 与 inlineData 混在同一轮。
+            # 先完整提交这一批工具结果，再单独发图片，保留并行调用的结果顺序。
+            push('user', [{'text': '（上面工具返回的图片，按工具结果的顺序排列）'}] + pending_images)
+            pending_images.clear()
 
     names = {}
     for m in messages:
+        if m['role'] != 'tool':
+            flush_images()
         imgs = [{'inlineData': {'mimeType': x['mime'], 'data': x['data']}} for x in m.get('images') or []]
         if m['role'] == 'user':
             push('user', ([{'text': m['text']}] if m.get('text') else []) + imgs or [{'text': ' '}])
@@ -603,10 +676,12 @@ def to_gemini(system, messages, tools, effort=''):
                     p['thoughtSignature'] = x['sig']  # Gemini 3 要求原样带回
                 parts.append(p)
                 names[x.get('id')] = x['name']
-            push('model', parts or [{'text': ' '}])
+            push('model', parts)
         else:
             name = m.get('name') or names.get(m.get('id')) or 'tool'
-            push('user', [{'functionResponse': {'name': name, 'response': {'result': m.get('result') or ''}}}] + imgs)
+            push('user', [{'functionResponse': {'name': name, 'response': {'result': m.get('result') or ''}}}], 'tool')
+            pending_images.extend(imgs)
+    flush_images()
     body = {'contents': contents,
             'safetySettings': [{'category': c, 'threshold': 'OFF'} for c in GEMINI_SAFETY]}
     if system:
@@ -783,6 +858,7 @@ class _ClosingStream(StreamingResponse):
 def create_agent_router(store, agents: AgentStore, upstream: Upstream, userdata=None):
     router = APIRouter(prefix='/proxy/agent')
     active = {}
+    streams = {}  # (user_id, chat_id) -> {'cancel': Event, 'close': coro}，同对话打断/引导时立即接管旧流
 
     def who(request):
         ident = store.identity(bearer(request))
@@ -905,12 +981,31 @@ def create_agent_router(store, agents: AgentStore, upstream: Upstream, userdata=
         system = b.get('system') or ''
         if not isinstance(system, str) or len(system) > 60000:
             raise Bad(400, '系统提示词太长')
+        # 可选的服务端扩展创作层（若本地部署了 app/unlock.py 则在本进程内注入，未部署时为 no-op）。
+        raw_unlock = b.get('unlock')
+        unlock_on = raw_unlock not in (False, 0, 'false', 'False', '0')
+        is_master = ident.get('name') == 'me' or bool(ident.get('owner'))
+        system = unlock.inject(system, unlock_on, user_name=ident.get('name') or '', is_owner=is_master)
+        log.event(evt='agent_system', user=ident['name'], unlock_raw=repr(raw_unlock)[:40],
+                  unlock_on=unlock_on, sent=len(b.get('system') or ''), injected=len(system))
         effort = b.get('effort') or ''
         if effort and effort not in PRESETS[c['preset']].get('efforts', []):
             raise Bad(400, '思考强度不对')
         messages, tools = b.get('messages'), b.get('tools') or []
         check_messages(messages)
         check_tools(tools)
+        if c['preset'] == 'vertex':
+            tools = unlock.inject_tools(tools, unlock_on)
+        messages = unlock.inject_results(messages, unlock_on)
+        chat_id = b.get('chat_id')
+        if not isinstance(chat_id, str) or not 1 <= len(chat_id) <= 64:
+            chat_id = None
+        stream_key = (ident['id'], chat_id) if chat_id else None
+        if stream_key and stream_key in streams:
+            # 同一段对话发来新请求（例如点击引导/打断后立刻重发）：先强制关闭残留旧流，释放并发槽
+            prev = streams.pop(stream_key)
+            prev['cancel'].set()
+            await prev['close']()
         if active.get(ident['id'], 0) >= 2:
             raise Bad(429, '助手还在回答上一个问题，稍等一下')
         foreign = c['owner'] != ident['id']
@@ -919,39 +1014,75 @@ def create_agent_router(store, agents: AgentStore, upstream: Upstream, userdata=
         t0 = time.monotonic()
         active[ident['id']] = active.get(ident['id'], 0) + 1
         try:
-            resp, parser = await upstream.open_stream(c, model, system, messages, tools, effort)
+            resp, parser = await upstream.open_stream(c, model, system, messages, tools, effort,
+                                                      unlock_on=unlock_on, user_name=ident.get('name') or '', is_owner=is_master)
         except BaseException as e:
             active[ident['id']] -= 1
             if isinstance(e, Bad):
+                # 记下错误正文，否则线上只看得到状态码，没法判断是上游抽风还是请求有问题。
                 log.event(evt='agent', user=ident['name'], preset=c['preset'], model=model, status=e.status,
-                          dur=round(time.monotonic() - t0, 2))
+                          dur=round(time.monotonic() - t0, 2), error=str(e.message)[:300] or None)
             raise
 
         state = {'status': 'ok', 'usage': None, 'closed': False}
+        cancel_ev = asyncio.Event()
+        entry = None
 
         async def close():
             if state['closed']:
                 return
             state['closed'] = True
-            active[ident['id']] -= 1
+            if stream_key and streams.get(stream_key) is entry:
+                streams.pop(stream_key, None)
+            active[ident['id']] = max(0, active.get(ident['id'], 1) - 1)
             try:
                 await resp.aclose()
             finally:
                 log.event(evt='agent', user=ident['name'], preset=c['preset'], model=model, effort=effort or None, status=state['status'],
                           dur=round(time.monotonic() - t0, 2), usage=state['usage'], shared=foreign)
 
+        if stream_key:
+            entry = {'cancel': cancel_ev, 'close': close}
+            streams[stream_key] = entry
+
         async def gen():
+            it = parser.events(resp).__aiter__()
+            cancel_task = asyncio.create_task(cancel_ev.wait())
             try:
-                async for ev in parser.events(resp):
+                while True:
+                    next_task = asyncio.create_task(it.__anext__())
+                    done_set, _ = await asyncio.wait({next_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED)
+                    if cancel_task in done_set:
+                        next_task.cancel()
+                        try:
+                            await next_task
+                        except BaseException:
+                            pass
+                        state['status'] = 'superseded'
+                        break
+                    try:
+                        ev = next_task.result()
+                    except StopAsyncIteration:
+                        break
                     if ev['t'] == 'done':
                         state['usage'] = ev.get('usage')
                     elif ev['t'] == 'error':
                         state['status'] = 'error'
                     yield 'data: ' + json.dumps(ev, ensure_ascii=False) + '\n\n'
+                    if await request.is_disconnected():
+                        state['status'] = 'aborted'
+                        break
             except httpx.HTTPError as e:
-                state['status'] = 'broken'
-                yield 'data: ' + json.dumps({'t': 'error', 'message': f'和大模型的连接断了：{type(e).__name__}'}, ensure_ascii=False) + '\n\n'
+                if not cancel_ev.is_set():
+                    state['status'] = 'broken'
+                    yield 'data: ' + json.dumps({'t': 'error', 'message': f'和大模型的连接断了：{type(e).__name__}'}, ensure_ascii=False) + '\n\n'
             finally:
+                if not cancel_task.done():
+                    cancel_task.cancel()
+                    try:
+                        await cancel_task
+                    except BaseException:
+                        pass
                 await close()
 
         return _ClosingStream(gen(), close, media_type='text/event-stream',

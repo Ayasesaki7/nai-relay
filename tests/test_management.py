@@ -194,7 +194,8 @@ class ManagementTests(unittest.IsolatedAsyncioTestCase):
         js = await self.client.get(f'/static/v/{v}/js/util.js')
         self.assertEqual(js.status_code, 200)
         self.assertIn('immutable', js.headers['cache-control'])
-        self.assertEqual((await self.client.get('/static/v/old/js/util.js')).headers['cache-control'], 'no-cache')
+        # 旧版本地址必须失效：内容变了，旧 URL 不能再从边缘缓存里吐旧文件。
+        self.assertEqual((await self.client.get('/static/v/old/js/util.js')).status_code, 404)
         self.assertEqual((await self.client.get('/static/js/util.js')).headers['cache-control'], 'no-cache')
         for bad in [f'/static/v/{v}/../app/config.py', f'/static/v/{v}/%2e%2e/app/config.py', f'/static/v/{v}/nope.js']:
             self.assertEqual((await self.client.get(bad)).status_code, 404, bad)
@@ -207,6 +208,56 @@ class ManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('data-ui="studio"', old.text)
         self.assertIn('id="prompt"', old.text)
         self.assertIn('data-ui="studio"', (await self.client.get('/', cookies={'nai_ui': 'junk'})).text)
+
+    async def test_usage_stats_and_gelbooru_config_and_stream_headers(self):
+        from datetime import datetime
+        from app.management import summarize_usage
+
+        logdir = Path(self.directory.name) / 'logs'
+        logdir.mkdir()
+        (logdir / 'proxy.log').write_text('\n'.join([
+            '2026-11-23 10:00:00 {"evt":"request","status":200,"dur":3.2,"user":"me","method":"POST","path":"/ai/generate-image-stream","n_samples":4}',
+            '2026-11-23 10:05:00 {"evt":"request","status":429,"dur":0.5,"user":"friend","method":"POST","path":"/ai/generate-image","error":"rate limited"}',
+            '2026-11-23 10:06:00 {"evt":"request","status":200,"dur":1.1,"user":"me","method":"POST","path":"/ai/upscale"}',
+            '2026-11-23 10:07:00 {"evt":"agent","status":"ok","dur":2.0,"user":"me","model":"gemini"}',
+            '2026-11-20 09:00:00 {"evt":"request","status":200,"dur":4.0,"user":"friend","method":"POST","path":"/ai/generate-image","n_samples":1}',
+            '2026-10-01 09:00:00 {"evt":"request","status":200,"dur":2.0,"user":"friend","method":"POST","path":"/ai/generate-image","n_samples":2}',
+            'not-a-json-line',
+        ]), encoding='utf-8')
+        s = summarize_usage(logdir, datetime(2026, 11, 23, 22, 0, 0))
+        self.assertEqual(s['windows']['today']['total']['gen_ok'], 1)
+        self.assertEqual(s['windows']['today']['total']['images'], 4)
+        self.assertEqual(s['windows']['today']['total']['gen_err'], 1)
+        self.assertEqual(s['windows']['today']['total']['tool_ok'], 1)
+        self.assertEqual(s['windows']['today']['total']['agent_ok'], 1)
+        self.assertEqual(s['windows']['week']['total']['gen_ok'], 2)
+        self.assertEqual(s['windows']['all']['total']['gen_ok'], 3)
+        self.assertEqual(len(s['recent_errors']), 1)
+        self.assertEqual(s['recent_errors'][0]['user'], 'friend')
+
+        # 统计接口受管理员权限保护
+        self.assertEqual((await self.request('GET', '/stats', key=MEMBER)).status_code, 403)
+        with patch.object(m.config, 'LOG_DIR', str(logdir)):
+            r = await self.request('GET', '/stats')
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json()['windows']['all']['total']['images'], 7)
+
+        # Gelbooru 配置通过管理接口保存且不回显完整 key，并即时体现在图站源列表里
+        r = await self.request('POST', '/booru', {'user_id': '123456', 'api_key': 'gb_secret_key_abcdefgh'})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()['gelbooru']['configured'])
+        self.assertNotIn('gb_secret_key_abcdefgh', r.text)
+        srcs = (await self.client.get('/proxy/booru/sources', headers={'Authorization': 'Bearer ' + MEMBER})).json()['items']
+        self.assertTrue(next(x for x in srcs if x['id'] == 'gelbooru')['ready'])
+        r2 = await self.request('POST', '/booru', {'user_id': '', 'api_key': ''})
+        self.assertEqual(r2.status_code, 200)
+        self.assertFalse(r2.json()['gelbooru']['configured'])
+
+        # 流式生图代理自动带防缓冲头
+        sr = await self.client.post('/ai/generate-image-stream', json={'input': '1girl'}, headers={'Authorization': 'Bearer ' + OWNER})
+        self.assertEqual(sr.status_code, 200)
+        self.assertEqual(sr.headers.get('x-accel-buffering'), 'no')
+        self.assertIn('no-cache', sr.headers.get('cache-control', ''))
 
 
 

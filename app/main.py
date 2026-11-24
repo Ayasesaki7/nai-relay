@@ -128,7 +128,7 @@ app.include_router(create_tag_router(control, tag_dict, lambda: client))
 app.include_router(create_userdata_router(control, user_data))
 app.include_router(create_gallery_router(control, gallery))
 app.include_router(create_assets_router(control, assets))
-app.include_router(create_booru_router(control, Booru(lambda: client)))
+app.include_router(create_booru_router(control, Booru(lambda: client, control.gelbooru_auth)))
 agent_store = AgentStore(os.environ.get('AGENT_FILE') or Path(control.path).parent / 'agent.json')
 app.include_router(create_agent_router(control, agent_store, Upstream(lambda: client), user_data))
 
@@ -231,11 +231,14 @@ async def index(request: Request):
 
 @app.get("/static/v/{ver}/{name:path}", include_in_schema=False)
 async def versioned_static(ver: str, name: str):
+    # 只服务当前内容的版本。旧版本地址直接失效：文件内容变了，旧 URL 就不该再吐得出来，
+    # 否则边缘缓存（immutable 一年）会把已经撤下的前端文件继续对外提供。
+    if ver != ASSET_VERSION:
+        return _error(404, "Not found")
     path = (WEB_DIR / name).resolve()
     if not path.is_relative_to(WEB_DIR) or not path.is_file():
         return _error(404, "Not found")
-    cache = "public, max-age=31536000, immutable" if ver == ASSET_VERSION else "no-cache"
-    return FileResponse(path, headers={"Cache-Control": cache})
+    return FileResponse(path, headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 
 class _RevalidatedStatic(StaticFiles):
@@ -333,6 +336,9 @@ async def proxy(request: Request, full_path: str):
         raise
 
     out_headers = {k: v for k, v in resp.headers.items() if k.lower() in PASS_RESPONSE_HEADERS}
+    if path == "/ai/generate-image-stream":
+        out_headers["Cache-Control"] = "no-cache, no-transform"
+        out_headers["X-Accel-Buffering"] = "no"
 
     # 出错的响应一般很小，读完记下来，方便排查（比如 429 并发锁、402 余额不足）
     if resp.status_code >= 400:

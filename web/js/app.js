@@ -6,8 +6,11 @@ import { createGallery } from './gallery.js';
 import { createQueue } from './queue.js';
 import { createAssets } from './assets.js';
 import { createBooru } from './booru.js';
+import { createComic } from './comic.js';
 import { createAgent } from './agent.js';
 import { createShell, UI_MODE, switchUi } from './shell.js';
+import { openShareModal } from './share.js';
+import { parseNaiStream } from './stream.js';
 import {
   $, h, icon, blobToB64, bytesToB64, hashString, padForReference, fitDims, resizeToPng, makeThumb,
   quantizeMask, unzip, isImageBytes, readPngText, readStealthMeta, zipFiles, store, safeStorage, uid, randomSeed, clamp,
@@ -19,9 +22,9 @@ const STATE_STORAGE = 'nai-studio:state';
 // 只持久化文字和数值参数；参考图、底图体积大，只留在内存里
 const PERSIST = [
   'modelId', 'prompt', 'negative', 'ucPreset', 'quality', 'characters', 'autoPosition', 'width', 'height', 'steps',
-  'scale', 'sampler', 'noiseSchedule', 'cfgRescale', 'seed', 'nSamples', 'variety', 'transparent', 'refTab',
+  'scale', 'sampler', 'noiseSchedule', 'cfgRescale', 'seed', 'nSamples', 'variety', 'transparent', 'refTab', 'streamPreview',
 ];
-const PARAM_KEYS = PERSIST.filter((k) => k !== 'refTab');
+const PARAM_KEYS = PERSIST.filter((k) => k !== 'refTab' && k !== 'streamPreview');
 const BASE_MAX_AREA = 1536 * 1024;
 const MAX_VIBES = 10;
 
@@ -35,7 +38,7 @@ const defaults = () => ({
   autoPosition: true,
   width: 832,
   height: 1216,
-  steps: 23,
+  steps: 28, // 28 步是 Opus 每批免单的门槛，超了才扣 Anlas
   scale: 5,
   sampler: 'k_euler_ancestral',
   noiseSchedule: 'karras',
@@ -44,6 +47,7 @@ const defaults = () => ({
   nSamples: 1,
   variety: false,
   transparent: false,
+  streamPreview: true,
   refTab: 'charRef',
   base: null,
   charRefs: [],
@@ -63,7 +67,12 @@ const app = {
   busyLabel: '',
   view: null,
   viewUrl: null,
+  liveUrl: null,
+  liveActive: false,
+  liveHidden: false,
   history: [],
+  histQuery: '',
+  histFilter: 'all',
   thumbUrls: new Map(),
   pollTimer: null,
   user: null, // { id, name, admin }
@@ -81,9 +90,14 @@ const api = N.createApi(() => app.key, () => logout('密钥已失效，请重新
 // TAG 检索面板、词库可以往这些输入框里加词：正面、负面、各个角色
 let lastTagTarget = 'prompt';
 const promptTargets = () => [
-  { id: 'prompt', label: '正面', ta: $('#prompt') },
+  { id: 'prompt', label: '正面', ta: $('#prompt'), negTa: $('#negative') },
   { id: 'negative', label: '负面', ta: $('#negative') },
-  ...S.characters.map((ch, i) => ({ id: `char:${ch.id}`, label: `角色 ${i + 1}`, ta: document.querySelector(`textarea[data-char="${ch.id}"]`) })),
+  ...S.characters.map((ch, i) => ({
+    id: `char:${ch.id}`,
+    label: `角色 ${i + 1}`,
+    ta: document.querySelector(`textarea[data-char="${ch.id}"]`),
+    negTa: document.querySelector(`textarea[data-char-neg="${ch.id}"]`),
+  })),
 ].filter((t) => t.ta);
 const tagPanel = createTagPanel({
   api,
@@ -166,6 +180,32 @@ const booru = createBooru({
   openPage: (o) => shell?.openPage(o),
   importBlob: (blob) => handleImported(blob),
 });
+const comic = createComic({
+  api,
+  toast: (...a) => toast(...a),
+  openModal: (...a) => openModal(...a),
+  confirmDialog: (...a) => confirmDialog(...a),
+  saveBlob: (b, n) => saveBlob(b, n),
+  openPage: (o) => shell?.openPage(o),
+  openNav: () => (shell ? shell.nav('comic') : comic.open()),
+  getHistory: () => app.history,
+  thumbUrl: (rec) => thumbUrl(rec),
+  getLlmRuntime: () => agent.getLlmRuntime(),
+  applyPanelRatio: (w, hh) => {
+    if (S.base) {
+      toast('当前设置了底图，画幅跟随底图；移除底图后可自由调整比例', 'info', 4000);
+    } else {
+      S.width = w;
+      S.height = hh;
+      syncControls();
+      changed('width');
+      toast(`已按分镜比例设好画布 ${w}×${hh}，生图后回来填格吧`, 'ok', 3500);
+    }
+    if (shell) shell.nav('create');
+    else comic.close();
+  },
+  saveToGallery: (rec, anchor) => gallery.saveWithPicker([rec], anchor),
+});
 
 const agent = createAgent({
   api,
@@ -182,8 +222,17 @@ const agent = createAgent({
   generateProblem: (src) => generateProblem(src),
   costInfo: (src) => costInfo(src),
   agentGenerate: (frozen) => agentGenerate(frozen),
+  // 批量：把一组带各自提示词的状态推进队列，由队列按顺序出图。
+  enqueueBatch: (states) => {
+    let added = 0;
+    for (const st of states) {
+      if (queue.addState(st, 1)) added++;
+    }
+    return added;
+  },
   getHistory: () => app.history,
   library: library.agent,
+  comic: comic.agent,
   mount: UI_MODE === 'studio' ? () => $('#agent-dock') : undefined,
   onClose: () => shell?.nav('create'),
 });
@@ -195,6 +244,7 @@ const shell = UI_MODE === 'studio' ? createShell({
   open: {
     booru: () => booru.open(),
     gallery: () => gallery.open(),
+    comic: () => comic.open(),
     assets: () => assets.open(),
     library: () => library.open(),
   },
@@ -239,7 +289,7 @@ function mountBoard(ta) {
     isKnown: (t) => tagPanel.known(t),
     translate: (names) => tagPanel.translate(names),
     attachSuggest,
-    favorite: (text, anchor) => library.quickFavorite(text, anchor),
+    favorite: (text, anchor) => library.quickFavorite(ta.id === 'negative' || ta.classList.contains('neg') ? { text: '', neg: text } : text, anchor),
     lookup: (text) => {
       const id = ta.dataset.char ? `char:${ta.dataset.char}` : ta.id;
       if (promptTargets().some((t) => t.id === id)) lastTagTarget = id;
@@ -432,6 +482,7 @@ function buildStatic() {
   const tools = [
     ['download', '下载', downloadCurrent],
     ['copy', '复制', copyCurrent],
+    ['share', '分享', () => openShareModal(cur(), { openModal, toast, saveBlob })],
     ['star', '收藏', (e) => gallery.starMenu(cur(), e.currentTarget)],
     'sep',
     ['image', '设为底图', () => setBase(cur().blob)],
@@ -457,7 +508,27 @@ function buildStatic() {
       b.dataset.cost = ic;
       b.append(h('small', { class: 'tool-cost' }));
     }
-    $('#tools').append(b);
+    if (ic === 'grid') {
+      const opt = h('button', {
+        class: 'btn vary-opt', id: 'vary-opt-btn', type: 'button', title: '调整变体强度、张数与参考图',
+        onclick: (e) => cur() && openVaryPopover(e.currentTarget),
+      }, icon('down', 12));
+      opt.dataset.needParams = '1';
+      $('#tools').append(h('span', { class: 'vary-group' }, b, opt));
+    } else {
+      $('#tools').append(b);
+    }
+  }
+  const filters = $('#hist-filters');
+  if (filters) {
+    filters.replaceChildren(...N.HISTORY_FILTERS.map(([id, label]) => h('button', {
+      type: 'button', class: id === app.histFilter ? 'on' : '', 'data-f': id,
+      onclick: () => {
+        app.histFilter = id;
+        paintHistFilters();
+        renderHistory();
+      },
+    }, label)));
   }
 }
 
@@ -501,6 +572,8 @@ function bindControls() {
   $('#booru-open').addEventListener('click', () => booru.open());
   $('#gallery-open').append(icon('cloud', 15), h('span', {}, '我的图库'));
   $('#gallery-open').addEventListener('click', () => gallery.open());
+  $('#comic-open').append(icon('comic', 15), h('span', {}, '漫画'));
+  $('#comic-open').addEventListener('click', () => comic.open());
   $('#agent-open').append(icon('sparkles', 15), h('span', {}, '助手'));
   $('#agent-open').addEventListener('click', () => agent.toggle());
   $('#ui-switch').addEventListener('click', () => switchUi(UI_MODE === 'studio' ? 'classic' : 'studio'));
@@ -539,14 +612,66 @@ function bindControls() {
     b.addEventListener('click', () => { S.refTab = b.dataset.tab; renderTabs(); save(); });
   }
   $('#generate').addEventListener('click', generate);
+  $('#stream-toggle')?.addEventListener('click', () => {
+    S.streamPreview = !S.streamPreview;
+    syncControls();
+    save();
+    toast(S.streamPreview ? '已开启流式生图（实时去噪预览）' : '已关闭流式生图（使用传统整图生成）', 'info', 2000);
+  });
   $('#queue-btn').addEventListener('click', () => queue.open());
   $('#queue-btn .q-ic').append(icon('list', 18));
   $('#busy-cancel').addEventListener('click', () => app.busy?.abort());
+  $('#busy-preview')?.addEventListener('click', () => {
+    app.liveHidden = false;
+    paintLiveOverlay();
+  });
+  $('#hist-search')?.addEventListener('input', (e) => {
+    app.histQuery = e.target.value;
+    renderHistory();
+  });
   $('#logout').addEventListener('click', () => logout());
   $('#hist-clear').addEventListener('click', clearHistory);
   $('#hist-select').addEventListener('click', () => setSelecting(!app.select));
   $('#view-img').addEventListener('click', () => $('#viewer').classList.toggle('zoom'));
+  // 手机端左右滑动翻图（放大查看或双指缩放时不触发）
+  (() => {
+    const viewer = $('#viewer');
+    let sw = null;
+    viewer.addEventListener('touchstart', (e) => {
+      if (e.touches.length !== 1 || viewer.classList.contains('zoom') || (app.liveActive && !app.liveHidden) || !cur()) {
+        sw = null;
+        return;
+      }
+      const t = e.touches[0];
+      sw = { x: t.clientX, y: t.clientY, at: Date.now() };
+    }, { passive: true });
+    viewer.addEventListener('touchmove', (e) => {
+      if (e.touches.length > 1) sw = null;
+    }, { passive: true });
+    viewer.addEventListener('touchend', (e) => {
+      if (!sw || e.changedTouches.length !== 1) return;
+      const t = e.changedTouches[0];
+      const dx = t.clientX - sw.x;
+      const dy = t.clientY - sw.y;
+      const dt = Date.now() - sw.at;
+      sw = null;
+      if (dt < 700 && Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+        navigate(dx < 0 ? 1 : -1);
+      }
+    }, { passive: true });
+  })();
   $('#login-form').addEventListener('submit', onLogin);
+}
+
+function paintStreamToggle() {
+  const b = $('#stream-toggle');
+  if (!b) return;
+  const on = !!S.streamPreview;
+  b.classList.toggle('on', on);
+  b.setAttribute('aria-pressed', String(on));
+  const lbl = b.querySelector('.st-lbl');
+  if (lbl) lbl.textContent = on ? '流式' : '整图';
+  b.title = on ? '流式生图已开启（点击切换为传统整图生成）' : '流式生图已关闭（点击开启实时去噪预览）';
 }
 
 function syncControls() {
@@ -559,6 +684,7 @@ function syncControls() {
   refreshWeightHighlights();
   refreshBoards();
   library.renderBar();
+  paintStreamToggle();
 }
 
 function changed(key) {
@@ -566,6 +692,7 @@ function changed(key) {
   if (key === 'width' || key === 'height') renderSizes();
   if (key === 'autoPosition') renderCharacters();
   if (key === 'nSamples') renderNSamples();
+  if (key === 'streamPreview') paintStreamToggle();
   updateCost();
 }
 
@@ -673,7 +800,7 @@ function charCard(ch, i) {
     oninput: (e) => { ch.prompt = e.target.value; save(); },
   });
   const neg = h('textarea', {
-    class: 'tag-input neg', rows: 1, spellcheck: 'false', value: ch.negative, 'data-hist': `c:${ch.id}:n`,
+    class: 'tag-input neg', rows: 1, spellcheck: 'false', value: ch.negative, 'data-char-neg': ch.id, 'data-hist': `c:${ch.id}:n`,
     placeholder: '这个角色不要出现的（可选）',
     oninput: (e) => { ch.negative = e.target.value; save(); },
   });
@@ -714,7 +841,9 @@ function charCard(ch, i) {
       h('span', { class: 'idx' }, i + 1),
       h('span', { class: 'name' }, `角色 ${i + 1}`),
       h('span', { class: 'char-tools' },
-        mini('star', '收藏这个角色的提示词', (e) => (ch.prompt.trim() ? library.quickFavorite(ch.prompt, e.currentTarget) : toast('先写角色提示词', 'error'))),
+        mini('star', '收藏这个角色的提示词（含正面和负面）', (e) => (ch.prompt.trim() || ch.negative.trim()
+          ? library.quickFavorite({ text: ch.prompt, neg: ch.negative }, e.currentTarget)
+          : toast('先写角色提示词', 'error'))),
         mini('up', '上移', () => move(i - 1), i === 0),
         mini('down', '下移', () => move(i + 1), i === n - 1),
         mini('copy', '复制一份', () => {
@@ -755,6 +884,7 @@ function refsChanged() {
   renderVibes();
   updateBadges();
   updateCost();
+  paintToolCosts();
 }
 
 function renderCharRefs() {
@@ -777,7 +907,8 @@ async function addCharRef(files) {
   if (!files[0]) return;
   try {
     const b64 = await padForReference(files[0]);
-    S.charRefs = [{ id: uid(), b64, url: URL.createObjectURL(files[0]), type: 'character&style', strength: 1, fidelity: 0.8, fileName: baseName(files[0]) }];
+    for (const r of S.charRefs) if (r.url) URL.revokeObjectURL(r.url);
+    S.charRefs = [{ id: uid(), b64, hash: rememberRef(b64), url: URL.createObjectURL(files[0]), type: 'character&style', strength: 1, fidelity: 0.8, fileName: baseName(files[0]) }];
   } catch (e) {
     toast(`图片读取失败：${e.message}`, 'error');
   }
@@ -829,6 +960,7 @@ const checkVibeCache = debounce(async () => {
     paintVibeStatus(v);
   }
   updateCost();
+  paintToolCosts();
 }, 250);
 
 function paintVibeStatus(v) {
@@ -967,7 +1099,8 @@ async function useAssets(items) {
       const x = refs[refs.length - 1];
       const blob = await api.assetFile(x.id);
       for (const r of S.charRefs) URL.revokeObjectURL(r.url);
-      S.charRefs = [{ id: uid(), b64: await padForReference(blob), url: URL.createObjectURL(blob), ...x.params, asset: x.id, name: x.name }];
+      const b64 = await padForReference(blob);
+      S.charRefs = [{ id: uid(), b64, hash: rememberRef(b64), url: URL.createObjectURL(blob), ...x.params, asset: x.id, name: x.name }];
       S.refTab = 'charRef';
       if (refs.length > 1) toast('角色参考同时只能用一张，用了最后选的那张', 'info');
     }
@@ -1013,6 +1146,7 @@ async function encodeVibes(signal, src = S) {
     if (!enc) enc = await pullVibeEncoding(v, key, modelId).catch(() => null);
     if (!enc) {
       if (v.encOnly) throw new Error(`氛围参考「${v.name || i + 1}」没有原图，只能用于导入时自带编码的模型`);
+      if (!v.b64) throw new Error(`原图的氛围参考「${v.name || i + 1}」本地缓存已清理，请重新加载后再试`);
       setBusyText(`编码氛围参考 ${i + 1}/${src.vibes.length}`);
       const bytes = await api.encodeVibe({ image: v.b64, model: modelId, information_extracted: v.info }, signal);
       enc = bytesToB64(bytes);
@@ -1225,11 +1359,71 @@ function paintBusyText() {
   $('#busy-text').textContent = app.busyLabel + (q?.waiting ? ` · 队列中还有 ${q.waiting} 个` : '');
 }
 
+function paintLiveOverlay() {
+  const liveImg = $('#live-img');
+  const viewer = $('#viewer');
+  const busy = $('#busy');
+  const prevBtn = $('#busy-preview');
+  const show = app.liveActive && !app.liveHidden && !!app.liveUrl;
+  if (liveImg) liveImg.hidden = !show;
+  if (viewer) viewer.classList.toggle('live-on', show);
+  if (show) $('#empty').hidden = true;
+  if (busy) busy.classList.toggle('live', app.liveActive);
+  if (prevBtn) prevBtn.hidden = !(app.liveActive && app.liveHidden);
+}
+
+function showLivePreview(blob, step, totalSteps, sample, nSamples, baseLabel) {
+  const prev = app.liveUrl;
+  app.liveUrl = URL.createObjectURL(blob);
+  app.liveActive = true;
+  const liveImg = $('#live-img');
+  if (liveImg) {
+    const pct = step != null && totalSteps > 0 ? clamp(Math.round(((step + 1) / totalSteps) * 100), 2, 99) : null;
+    // NAI 中间帧本身已是低分辨率潜空间解码，只需极轻微柔化并在后半程归零，避免过糊
+    const blurPx = pct == null ? 0.8 : Math.max(0, (1 - pct / 55) * 1.6);
+    liveImg.style.setProperty('--live-blur', `${blurPx.toFixed(1)}px`);
+    liveImg.src = app.liveUrl;
+    const bar = $('#busy-bar');
+    const prog = $('#busy-prog');
+    if (bar && prog) {
+      bar.hidden = pct == null;
+      if (pct != null) prog.style.width = `${pct}%`;
+    }
+    const stepText = step != null && totalSteps > 0 ? `第 ${Math.min(step + 1, totalSteps)}/${totalSteps} 步` : '实时预览';
+    const sampleText = nSamples > 1 ? ` · 图 ${sample + 1}/${nSamples}` : '';
+    setBusyText(`${baseLabel} · ${stepText}${sampleText}`);
+  }
+  if (prev) setTimeout(() => URL.revokeObjectURL(prev), 500);
+  paintLiveOverlay();
+}
+
+function clearLivePreview() {
+  if (app.liveUrl) URL.revokeObjectURL(app.liveUrl);
+  app.liveUrl = null;
+  app.liveActive = false;
+  app.liveHidden = false;
+  $('#viewer')?.classList.remove('live-on');
+  const liveImg = $('#live-img');
+  if (liveImg) {
+    liveImg.hidden = true;
+    liveImg.removeAttribute('src');
+    liveImg.style.removeProperty('--live-blur');
+  }
+  const bar = $('#busy-bar');
+  const prog = $('#busy-prog');
+  if (bar) bar.hidden = true;
+  if (prog) prog.style.width = '0%';
+  const prevBtn = $('#busy-preview');
+  if (prevBtn) prevBtn.hidden = true;
+  $('#busy')?.classList.remove('live');
+}
+
 async function runTask(label, fn) {
   if (app.busy) {
     toast('上一个任务还没结束', 'error');
     return false;
   }
+  clearLivePreview();
   const ctl = new AbortController();
   app.busy = ctl;
   const t0 = performance.now();
@@ -1251,6 +1445,7 @@ async function runTask(label, fn) {
     return false;
   } finally {
     clearInterval(timer);
+    clearLivePreview();
     app.busy = null;
     $('#busy').hidden = true;
     $('#busy-time').textContent = '0.0s';
@@ -1278,22 +1473,93 @@ async function readNaiMeta(blob) {
 }
 
 const snapshotParams = (src = S) => structuredClone(pick(src, PARAM_KEYS));
+const refCache = new Map(); // hash → 补边后的参考图 b64（同步写入 IndexedDB 的 refs 表，按内容去重）
+
+function rememberRef(b64, key) {
+  if (!b64) return '';
+  const k = key || hashString(b64);
+  refCache.set(k, b64);
+  store.putRef(k, b64).catch(() => {});
+  return k;
+}
+
+/** 记录本次生成实际用到的角色参考 / 氛围参考（只存轻量元数据，原图按 hash 去重放 refs 表，不写进 params） */
+function snapshotRefs(src) {
+  const c = N.capsOf(N.modelById(src.modelId));
+  const charRefs = c.charRef
+    ? (src.charRefs || []).map((x) => {
+        const hash = rememberRef(x.b64, x.hash);
+        const item = { hash, type: x.type || 'character&style', strength: x.strength ?? 1, fidelity: x.fidelity ?? 0.8 };
+        if (x.asset) item.asset = x.asset;
+        if (x.name) item.name = x.name;
+        return item;
+      })
+    : [];
+  const vibes = c.vibe && !charRefs.length
+    ? (src.vibes || []).map((v) => {
+        const hash = v.b64 ? rememberRef(v.b64, v.hash) : (v.hash || '');
+        const item = { hash, strength: v.strength ?? 0.6, info: v.info ?? 1 };
+        if (v.encOnly) item.encOnly = true;
+        if (v.asset) item.asset = v.asset;
+        if (v.name) item.name = v.name;
+        return item;
+      })
+    : [];
+  return { charRefs, vibes };
+}
+
+async function loadRefB64(ref) {
+  if (ref.b64) return ref.b64;
+  if (ref.hash && refCache.has(ref.hash)) return refCache.get(ref.hash);
+  if (ref.hash) {
+    const saved = await store.getRef(ref.hash).catch(() => null);
+    if (saved) {
+      refCache.set(ref.hash, saved);
+      return saved;
+    }
+  }
+  const live = [...S.charRefs, ...S.vibes].find((x) => x.b64 && ((ref.hash && (x.hash || hashString(x.b64)) === ref.hash) || (ref.asset && x.asset === ref.asset)));
+  if (live?.b64) {
+    if (ref.hash) rememberRef(live.b64, ref.hash);
+    return live.b64;
+  }
+  if (ref.asset) {
+    const blob = await api.assetFile(ref.asset, false).catch(() => null);
+    if (blob) {
+      const b64 = await padForReference(blob);
+      rememberRef(b64, ref.hash);
+      return b64;
+    }
+  }
+  return null;
+}
+
+async function hydrateVaryRefs(src) {
+  for (const r of src.charRefs) {
+    r.b64 = await loadRefB64(r);
+    if (!r.b64) throw new Error('原图的角色参考本地缓存已失效，请重新上传角色参考图或从素材库加载后再试');
+  }
+  for (const v of src.vibes) {
+    if (!v.encOnly && !v.b64) v.b64 = await loadRefB64(v);
+  }
+}
 
 /** 生成用的提示词：去掉停用的词（// 开头），把 __分类__ 换成词库里随机一条 */
 function resolvedState(src = S) {
   src = library.withFixed(src); // 启用的固定词在这里拼进去，编辑框里不出现
   const missing = new Set();
-  const pickWild = (name) => {
-    const v = library.pickWild(name);
+  const pickSide = (side) => (name) => {
+    const v = library.pickWild(name, side);
     if (v == null) missing.add(name);
     return v;
   };
-  const r = (text) => resolvePrompt(text || '', pickWild);
+  const rp = (text) => resolvePrompt(text || '', pickSide('pos'));
+  const rn = (text) => resolvePrompt(text || '', pickSide('neg'));
   const out = {
     ...src,
-    prompt: r(src.prompt),
-    negative: r(src.negative),
-    characters: src.characters.map((c) => ({ ...c, prompt: r(c.prompt), negative: r(c.negative) })),
+    prompt: rp(src.prompt),
+    negative: rn(src.negative),
+    characters: src.characters.map((c) => ({ ...c, prompt: rp(c.prompt), negative: rn(c.negative) })),
   };
   if (missing.size) toast(`词库里没有这些分类：${[...missing].join('、')}，对应的随机词会原样发送`, 'error', 6000);
   return out;
@@ -1328,15 +1594,44 @@ async function generateWith(src, signal, opts = {}) {
   const c = N.capsOf(N.modelById(src.modelId));
   const seed = src.seed !== '' ? Number(src.seed) : randomSeed();
   const vibes = c.vibe && src.vibes.length && !(c.charRef && src.charRefs.length) ? await encodeVibes(signal, src) : [];
-  const body = N.buildGenerateBody(R, { seed, vibes });
-  setBusyText(opts.busy || (body.action === 'infill' ? '局部重绘中' : body.action === 'img2img' ? '图生图中' : '生成中'));
-  const blobs = await extractImages(await api.generate(body, signal));
+  const baseAction = N.actionOf(R);
+  const baseLabel = opts.busy || (baseAction === 'infill' ? '局部重绘中' : baseAction === 'img2img' ? '图生图中' : '生成中');
+  setBusyText(baseLabel);
+  let blobs;
+  const useStream = !!S.streamPreview && !opts.noStream;
+  if (useStream) {
+    const streamBody = N.buildGenerateBody(R, { seed, vibes, stream: true });
+    let gotFrame = false;
+    try {
+      const res = await api.generateStream(streamBody, signal);
+      blobs = await parseNaiStream(res, (ev) => {
+        gotFrame = true;
+        if (ev.type === 'intermediate') {
+          showLivePreview(ev.blob, ev.step, R.steps, ev.sample, R.nSamples || 1, baseLabel);
+        } else if (ev.type === 'final' && (R.nSamples || 1) > 1) {
+          showLivePreview(ev.blob, R.steps - 1, R.steps, ev.sample, R.nSamples || 1, baseLabel);
+        }
+      });
+    } catch (e) {
+      if (e.name === 'AbortError') throw e;
+      const fallbackable = !gotFrame && (e.status === undefined || [400, 404, 422, 501].includes(e.status));
+      if (!fallbackable) throw e;
+      console.warn('stream preview fallback:', e);
+      clearLivePreview();
+      setBusyText(baseLabel);
+      blobs = await extractImages(await api.generate(N.buildGenerateBody(R, { seed, vibes }), signal));
+    }
+  } else {
+    blobs = await extractImages(await api.generate(N.buildGenerateBody(R, { seed, vibes }), signal));
+  }
+  clearLivePreview();
   const params = snapshotParams(R);
+  const refs = snapshotRefs(R);
   const recs = [];
+  const tool = opts.tool || (baseAction === 'infill' ? '重绘' : baseAction === 'img2img' ? '图生图' : null);
   for (const [i, blob] of blobs.entries()) {
     const meta = await readNaiMeta(blob);
-    const tool = opts.tool || (body.action === 'infill' ? '重绘' : body.action === 'img2img' ? '图生图' : null);
-    recs.push(await addRecord(blob, { kind: 'gen', tool, params: { ...params, seed: meta?.seed ?? seed + i } }));
+    recs.push(await addRecord(blob, { kind: 'gen', tool, params: { ...params, seed: meta?.seed ?? seed + i }, ...refs }));
   }
   showView(recs, 0);
   return recs;
@@ -1495,12 +1790,20 @@ function paintView() {
     app.viewUrl = URL.createObjectURL(rec.blob);
     img.src = app.viewUrl;
     img.hidden = false;
+    img.classList.remove('reveal');
+    void img.offsetWidth;
+    img.classList.add('reveal');
     $('#empty').hidden = true;
     const { items, index } = app.view;
     $('#batch').hidden = items.length < 2;
     if (items.length > 1) {
       $('#batch').replaceChildren(...items.map((r, i) => h('button', {
-        type: 'button', class: i === index ? 'on' : '', onclick: () => { app.view.index = i; paintView(); },
+        type: 'button', class: i === index ? 'on' : '',
+        onclick: () => {
+          if (app.liveActive) { app.liveHidden = true; paintLiveOverlay(); }
+          app.view.index = i;
+          paintView();
+        },
       }, h('img', { src: thumbUrl(r), alt: '' }))),
       h('button', { type: 'button', class: 'batch-dl', title: `打包下载这 ${items.length} 张`, onclick: () => downloadMany(items) }, icon('download', 18)));
     }
@@ -1509,7 +1812,8 @@ function paintView() {
     meta.replaceChildren(h('b', {}, `${rec.width}×${rec.height}`));
     if (rec.tool) meta.append(` · ${rec.tool}`);
     if (p) meta.append(` · ${N.modelById(p.modelId).label} ${N.modelById(p.modelId).sub} · seed ${p.seed}`);
-    meta.title = [meta.textContent, p?.prompt].filter(Boolean).join('\n');
+    const refTag = rec.charRefs?.length ? '含角色参考' : rec.vibes?.length ? `含 ${rec.vibes.length} 张氛围参考` : '';
+    meta.title = [meta.textContent, refTag, p?.prompt].filter(Boolean).join('\n');
   }
   for (const b of $('#tools').querySelectorAll('button')) b.disabled = !rec || (b.dataset.needParams && !rec.params);
   for (const el of $('#history').children) el.classList.toggle('on', el.dataset.id === rec?.id);
@@ -1547,12 +1851,22 @@ const costText = (c) => (c == null ? '不支持' : c === 0 ? '免费' : `${c} An
 const UPSCALE_MODEL = 'nai-diffusion-5-curated';
 const canUpscale = (r) => N.upscaleCost(r.width, r.height) != null;
 
+function varyRefLabel(picked) {
+  if (!VARY.keepRefs) return '不带参考';
+  if (picked.charSource) return picked.charSource === 'record' ? '含原图角色参考' : '含当前角色参考';
+  if (picked.vibeSource) return picked.vibeSource === 'record' ? `含原图 ${picked.vibes.length} 张氛围参考` : `含当前 ${picked.vibes.length} 张氛围参考`;
+  return '';
+}
+
 function toolCosts(r) {
   if (!r || !app.sub) return null;
+  const varySrc = r.params ? varyState(r, fitBase(r)) : null;
+  const varyPicked = r.params && VARY.keepRefs ? N.pickVaryRefs(r, S, varySrc.modelId) : null;
   return {
     upscale: canUpscale(r) ? N.upscaleCost(r.width, r.height) : null,
     director: Object.fromEntries(N.DIRECTOR_TOOLS.map((t) => [t.id, N.directorCost(t.id, r.width, r.height, app.sub)])),
-    vary: r.params ? costInfo(varyState(r, fitBase(r))) : null,
+    vary: varySrc ? costInfo(varySrc) : null,
+    varyRef: varyPicked ? varyRefLabel(varyPicked) : (r.params && !VARY.keepRefs ? '不带参考' : ''),
   };
 }
 
@@ -1569,7 +1883,12 @@ function paintToolCosts() {
     if (b.dataset.cost === 'grid') {
       const v = costs.vary;
       tag.textContent = v ? v.text.replace(/^≈ /, '') : '';
-      b.title = v ? `${label}：用这张图的参数再出 ${VARY.n} 张相似的图，${v.text}（${COST_NOTE}）` : label;
+      const refNote = costs.varyRef ? ` · ${costs.varyRef}` : '';
+      const preset = VARY_PRESETS.find((p) => Math.abs(p.strength - VARY.strength) < 0.005 && Math.abs(p.noise - VARY.noise) < 0.005);
+      const modeText = preset ? preset.label : `强度 ${VARY.strength}`;
+      b.title = v
+        ? `${label}（${modeText}，强度 ${VARY.strength} / 噪声 ${VARY.noise}，出 ${VARY.n} 张${refNote}）：${v.text}（${COST_NOTE}）`
+        : label;
     } else if (b.dataset.cost === 'upscale') {
       tag.textContent = costText(costs.upscale);
       b.title = `${label}：${costText(costs.upscale)}（${COST_NOTE}）`;
@@ -1640,8 +1959,11 @@ async function copyCurrent() {
 }
 
 async function toolResult(r, blobs, tool, toolId) {
+  const extra = {};
+  if (r.charRefs !== undefined) extra.charRefs = structuredClone(r.charRefs);
+  if (r.vibes !== undefined) extra.vibes = structuredClone(r.vibes);
   const recs = [];
-  for (const b of blobs) recs.push(await addRecord(b, { kind: 'tool', tool, toolId, params: r.params }));
+  for (const b of blobs) recs.push(await addRecord(b, { kind: 'tool', tool, toolId, params: r.params, ...extra }));
   showView(recs);
 }
 
@@ -1658,8 +1980,129 @@ async function upscaleCurrent() {
   if (ok) refreshSub();
 }
 
-// 变体：和 NAI 官网一样，用这张图的参数做图生图（强度 0.8、噪声 0.1），一次出 4 张、种子随机
-const VARY = { strength: 0.8, noise: 0.1, n: 4 };
+// 变体：默认与 NAI 官网一致（强度 0.8、噪声 0.1、出 4 张、自动携带参考图），可按档位微调并按用户持久化
+const VARY_STORAGE = 'nai-studio:vary';
+const VARY_PRESETS = [
+  { id: 'light', label: '轻微', desc: '保留构图细节', strength: 0.5, noise: 0.05 },
+  { id: 'std', label: '标准', desc: '官网默认幅度', strength: 0.8, noise: 0.1 },
+  { id: 'strong', label: '大幅', desc: '大胆重构画面', strength: 0.9, noise: 0.15 },
+];
+const defaultVary = () => ({ strength: 0.8, noise: 0.1, n: 4, keepRefs: true });
+const VARY = defaultVary();
+let varyPop = null;
+
+function varyKey() {
+  return app.user ? `${VARY_STORAGE}:${app.user.id}` : null;
+}
+
+function saveVaryConfig() {
+  const k = varyKey();
+  if (k) safeStorage(k, { strength: VARY.strength, noise: VARY.noise, n: VARY.n, keepRefs: VARY.keepRefs });
+}
+
+function loadVaryConfig() {
+  Object.assign(VARY, defaultVary());
+  const k = varyKey();
+  const saved = k ? safeStorage(k) : null;
+  if (!saved || typeof saved !== 'object') return;
+  if (typeof saved.strength === 'number') VARY.strength = +clamp(saved.strength, 0.2, 0.98).toFixed(2);
+  if (typeof saved.noise === 'number') VARY.noise = +clamp(saved.noise, 0, 0.5).toFixed(2);
+  if ([1, 2, 4].includes(saved.n)) VARY.n = saved.n;
+  if (typeof saved.keepRefs === 'boolean') VARY.keepRefs = saved.keepRefs;
+}
+
+function closeVaryPopover() {
+  if (!varyPop) return;
+  varyPop.remove();
+  varyPop = null;
+}
+
+function openVaryPopover(anchor) {
+  if (varyPop) {
+    closeVaryPopover();
+    return;
+  }
+  closeMenu();
+  const pop = h('div', { class: 'vary-pop' });
+  const costLine = h('div', { class: 'vary-pop-cost mono faint' });
+  const presetBtns = [];
+  const strSlider = slider({
+    min: 0.2, max: 0.98, step: 0.01,
+    get: () => VARY.strength,
+    set: (v) => { VARY.strength = v; onVaryChange(); },
+  });
+  const noiseSlider = slider({
+    min: 0, max: 0.5, step: 0.01,
+    get: () => VARY.noise,
+    set: (v) => { VARY.noise = v; onVaryChange(); },
+  });
+
+  function syncPop() {
+    for (const [btn, p] of presetBtns) {
+      btn.classList.toggle('on', Math.abs(p.strength - VARY.strength) < 0.005 && Math.abs(p.noise - VARY.noise) < 0.005);
+    }
+    strSlider.sync();
+    noiseSlider.sync();
+    const costs = toolCosts(cur());
+    if (costs?.vary) {
+      const refTxt = costs.varyRef ? ` · ${costs.varyRef}` : '';
+      costLine.textContent = `预计 ${costs.vary.text}（出 ${VARY.n} 张${refTxt}）`;
+    } else {
+      costLine.textContent = `强度 ${VARY.strength} · 噪声 ${VARY.noise} · 出 ${VARY.n} 张`;
+    }
+  }
+
+  function onVaryChange() {
+    saveVaryConfig();
+    paintToolCosts();
+    syncPop();
+  }
+
+  const presetRow = h('div', { class: 'vary-presets' });
+  for (const p of VARY_PRESETS) {
+    const btn = h('button', {
+      type: 'button', title: `${p.desc}（强度 ${p.strength} / 噪声 ${p.noise}）`,
+      onclick: () => {
+        VARY.strength = p.strength;
+        VARY.noise = p.noise;
+        onVaryChange();
+      },
+    }, h('b', {}, p.label), h('small', {}, `${p.strength}/${p.noise}`));
+    presetBtns.push([btn, p]);
+    presetRow.append(btn);
+  }
+
+  const countSeg = seg([[1, '1 张'], [2, '2 张'], [4, '4 张']], VARY.n, (n) => {
+    VARY.n = n;
+    onVaryChange();
+  }, 'small');
+
+  const keepChk = h('input', {
+    type: 'checkbox', class: 'switch', checked: VARY.keepRefs,
+    onchange: () => { VARY.keepRefs = keepChk.checked; onVaryChange(); },
+  });
+
+  pop.append(
+    h('div', { class: 'vary-pop-head' }, h('b', {}, '变体档位设置'), h('button', { class: 'icon-btn', type: 'button', onclick: closeVaryPopover }, icon('x', 13))),
+    presetRow,
+    field('变化强度', strSlider),
+    field('额外噪声', noiseSlider),
+    h('div', { class: 'field' }, h('label', {}, '生成张数'), countSeg),
+    h('label', { class: 'switch-row vary-ref-row' },
+      h('span', {}, h('b', {}, '携带角色 / 氛围参考'), h('small', {}, '关闭可省参考费，单张符合条件可免单')),
+      keepChk),
+    h('div', { class: 'vary-pop-foot' },
+      costLine,
+      h('button', { class: 'btn primary small', type: 'button', onclick: () => { closeVaryPopover(); varyCurrent(); } }, icon('grid', 13), '立即变体')),
+  );
+  document.body.append(pop);
+  varyPop = pop;
+  syncPop();
+  const r = anchor.getBoundingClientRect();
+  const { offsetWidth: pw, offsetHeight: ph } = pop;
+  pop.style.left = `${clamp(r.left + r.width / 2 - pw / 2, 10, innerWidth - pw - 10)}px`;
+  pop.style.top = `${r.top - ph - 10 > 10 ? r.top - ph - 10 : Math.min(r.bottom + 10, innerHeight - ph - 10)}px`;
+}
 
 /** 记录太大（比如放大过）时按底图上限缩小后的尺寸 */
 function fitBase(r) {
@@ -1670,6 +2113,8 @@ function fitBase(r) {
 
 function varyState(r, base) {
   // 记录里存的是实际发出去的参数（随机词已抽好、固定词已拼上），原样用，缺的项拿当前设置补
+  const modelId = r.params?.modelId || S.modelId;
+  const { charRefs, vibes } = VARY.keepRefs ? N.pickVaryRefs(r, S, modelId) : { charRefs: [], vibes: [] };
   return {
     ...structuredClone(pick(S, PARAM_KEYS)),
     ...structuredClone(pick(r.params, PARAM_KEYS)),
@@ -1678,8 +2123,8 @@ function varyState(r, base) {
     width: base?.width ?? r.params.width,
     height: base?.height ?? r.params.height,
     base: base || { strength: VARY.strength, noise: VARY.noise, mask: null },
-    charRefs: [],
-    vibes: [],
+    charRefs,
+    vibes,
   };
 }
 
@@ -1694,6 +2139,7 @@ async function varyCurrent() {
     const { b64, w, hh } = await baseImage(r.blob);
     const src = varyState(r, { b64, width: w, height: hh, strength: VARY.strength, noise: VARY.noise, mask: null });
     if (!src.prompt.trim() && !src.characters.some((c) => c.enabled && c.prompt.trim())) throw new Error('这张图没有记录提示词，没法做变体');
+    await hydrateVaryRefs(src);
     await generateWith(src, signal, { tool: '变体', busy: '变体生成中', asIs: true });
   });
   if (ok) refreshSub();
@@ -1967,9 +2413,21 @@ async function loadHistory() {
   if (!app.view && app.history[0]) showView([app.history[0]]);
 }
 
+function visibleHistory() {
+  return N.filterHistory(app.history, app.histQuery, app.histFilter);
+}
+
+function paintHistFilters() {
+  const box = $('#hist-filters');
+  if (!box) return;
+  for (const b of box.children) b.classList.toggle('on', b.dataset.f === app.histFilter);
+}
+
 function renderHistory() {
   const grid = $('#history');
-  grid.replaceChildren(...app.history.slice(0, 600).map((rec, idx) => {
+  const items = visibleHistory();
+  const filtering = !!app.histQuery.trim() || app.histFilter !== 'all';
+  grid.replaceChildren(...items.slice(0, 600).map((rec, idx) => {
     const el = h('div', {
       class: `hist-item${cur()?.id === rec.id ? ' on' : ''}${app.select?.has(rec.id) ? ' sel' : ''}`,
       draggable: 'true',
@@ -1978,6 +2436,10 @@ function renderHistory() {
         if (app.select) {
           pickRecord(idx, e.shiftKey);
           return;
+        }
+        if (app.liveActive) {
+          app.liveHidden = true;
+          paintLiveOverlay();
         }
         const i = app.view?.items.indexOf(rec) ?? -1;
         if (i >= 0) {
@@ -1997,8 +2459,10 @@ function renderHistory() {
     });
     return el;
   }));
-  $('#hist-count').textContent = app.history.length || '';
-  $('#hist-empty').hidden = app.history.length > 0;
+  $('#hist-count').textContent = filtering ? `${items.length}/${app.history.length}` : (app.history.length || '');
+  const empty = $('#hist-empty');
+  empty.textContent = app.history.length ? '没有匹配的历史记录' : '生成的图片会保存在这个浏览器里';
+  empty.hidden = items.length > 0;
   renderHistBar();
 }
 
@@ -2011,7 +2475,7 @@ function setSelecting(on) {
 }
 
 function pickRecord(idx, range) {
-  const ids = app.history.map((r) => r.id);
+  const ids = visibleHistory().map((r) => r.id);
   if (range && app.lastPick >= 0) {
     const [a, b] = [Math.min(app.lastPick, idx), Math.max(app.lastPick, idx)];
     for (let i = a; i <= b; i++) app.select.add(ids[i]);
@@ -2028,15 +2492,23 @@ function renderHistBar() {
   $('#hist-select').classList.toggle('on', !!app.select);
   bar.hidden = !app.select;
   if (!app.select) return;
+  const vis = visibleHistory();
   const n = app.select.size;
-  const all = n > 0 && n === app.history.length;
+  const all = vis.length > 0 && vis.every((r) => app.select.has(r.id));
   const chosen = () => app.history.filter((r) => app.select.has(r.id));
   bar.replaceChildren(
     h('div', { class: 'hist-bar-top' },
-      h('span', {}, `已选 ${n} / ${app.history.length}`),
+      h('span', {}, `已选 ${n} / ${vis.length}`),
       h('button', {
         class: 'text-btn', type: 'button',
-        onclick: () => { app.select = all ? new Set() : new Set(app.history.map((r) => r.id)); renderHistory(); },
+        onclick: () => {
+          if (all) {
+            for (const r of vis) app.select.delete(r.id);
+          } else {
+            for (const r of vis) app.select.add(r.id);
+          }
+          renderHistory();
+        },
       }, all ? '全不选' : '全选')),
     h('div', { class: 'hist-bar-btns' },
       h('button', { class: 'btn primary small', type: 'button', disabled: !n, onclick: () => downloadMany(chosen()) }, icon('download', 14), h('span', {}, '下载')),
@@ -2083,9 +2555,10 @@ function navigate(delta) {
     paintView();
     return;
   }
-  const i = app.history.findIndex((r) => r.id === cur().id);
-  const next = app.history[i + delta];
-  if (i >= 0 && next) showView([next]);
+  const list = visibleHistory();
+  const i = list.findIndex((r) => r.id === cur().id);
+  const next = i >= 0 ? list[i + delta] : app.history[app.history.findIndex((r) => r.id === cur().id) + delta];
+  if (next) showView([next]);
 }
 
 // ---------- 提示词补全 ----------
@@ -2270,15 +2743,27 @@ function loadUserState() {
   if (!N.MODELS.some((m) => m.id === S.modelId)) S.modelId = defaults().modelId;
   if (!Array.isArray(S.characters)) S.characters = [];
   for (const c of S.characters) c.id ||= uid();
+  loadVaryConfig();
   renderAll();
+  paintToolCosts();
   persist();
 }
 
 // 退出或换人时清掉上一个人的界面，避免看到别人的图和提示词
 function resetUserView() {
   app.select = null;
+  app.histQuery = '';
+  app.histFilter = 'all';
+  const hs = $('#hist-search');
+  if (hs) hs.value = '';
+  paintHistFilters();
+  closeVaryPopover();
+  clearLivePreview();
+  Object.assign(VARY, defaultVary());
   for (const u of app.thumbUrls.values()) URL.revokeObjectURL(u);
   app.thumbUrls.clear();
+  refCache.clear();
+  for (const r of [...S.charRefs, ...S.vibes]) if (r.url) URL.revokeObjectURL(r.url);
   app.history = [];
   showView([]);
   renderHistory();
@@ -2287,6 +2772,7 @@ function resetUserView() {
   queue.reset();
   assets.reset();
   booru.reset();
+  comic.reset();
   agent.reset();
   resetHistories();
   Object.assign(S, defaults());
@@ -2389,8 +2875,9 @@ function setupGlobal() {
   });
   addEventListener('mousedown', (e) => {
     if (!$('#menu').hidden && !$('#menu').contains(e.target)) closeMenu();
+    if (varyPop && !varyPop.contains(e.target) && !$('#vary-opt-btn')?.contains(e.target)) closeVaryPopover();
   });
-  addEventListener('resize', () => { closeMenu(); closeSuggest(); });
+  addEventListener('resize', () => { closeMenu(); closeVaryPopover(); closeSuggest(); });
   addEventListener('pagehide', persist);
   $('.controls-scroll').addEventListener('scroll', closeSuggest);
   addEventListener('keydown', (e) => {
@@ -2401,6 +2888,7 @@ function setupGlobal() {
     }
     if (e.key === 'Escape') {
       closeMenu();
+      closeVaryPopover();
       $('#viewer').classList.remove('zoom');
       if (app.select && !modalOpen()) setSelecting(false);
     }

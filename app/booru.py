@@ -107,8 +107,9 @@ def norm_gel(p: dict, src: str, base: str):
 
 
 class Booru:
-    def __init__(self, get_client):
+    def __init__(self, get_client, get_gelbooru_auth=gelbooru_auth):
         self.get_client = get_client
+        self.get_gelbooru_auth = get_gelbooru_auth
         self.cache = {}
 
     async def _get(self, url, params):
@@ -174,9 +175,9 @@ class Booru:
                 q.append('sort:score:desc')
             params = {'page': 'dapi', 's': 'post', 'q': 'index', 'json': 1, 'limit': PER_PAGE, 'pid': page - 1, 'tags': ' '.join(q)}
             if src == 'gelbooru':
-                auth = gelbooru_auth()
+                auth = self.get_gelbooru_auth()
                 if not auth:
-                    raise BooruError(400, 'Gelbooru 需要 API key：在服务器 .env 里填 GELBOORU_API_KEY 和 GELBOORU_USER_ID')
+                    raise BooruError(400, 'Gelbooru 需要 API key：可在管理面板（/manage）配置，或在服务器 .env 里填 GELBOORU_API_KEY 和 GELBOORU_USER_ID')
                 params.update(auth)
             raw = await self._get(f'{base}/index.php', params)
             if isinstance(raw, dict):
@@ -221,7 +222,7 @@ def create_booru_router(store, booru: Booru):
     async def sources(request: Request):
         if not authed(request):
             return _error(401, 'Invalid proxy key')
-        return {'items': [{'id': k, **v, 'ready': k != 'gelbooru' or bool(gelbooru_auth())} for k, v in SOURCES.items()]}
+        return {'items': [{'id': k, **v, 'ready': k != 'gelbooru' or bool(booru.get_gelbooru_auth())} for k, v in SOURCES.items()]}
 
     @router.get('/posts')
     async def posts(request: Request, src: str = 'danbooru', tags: str = '', page: int = 1, mode: str = 'latest',

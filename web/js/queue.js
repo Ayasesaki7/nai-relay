@@ -1,9 +1,170 @@
-// 批量任务：把当前设置冻结成一组任务排队，按顺序一张张生成。
+// 批量任务：把当前设置冻结成一组任务排队，按顺序一张张生成；支持 1–2 轴变参矩阵（XYZ 对比）。
 // 队列只在这个页面里（刷新或关掉页面就没了），中转那边本来就是一次跑一张，所以这里也串行。
-import { h, icon, uid, clamp } from './util.js';
+import { h, icon, uid, clamp, randomSeed } from './util.js';
+import { joinTags, SAMPLERS } from './nai.js';
 
 const MAX_RUNS = 100;
+export const MAX_MATRIX = 64;
 const STATUS = { wait: '等待', run: '生成中', done: '完成', fail: '失败', pause: '已暂停' };
+
+export const MATRIX_AXES = [
+  { id: 'prompt_add', label: '追加提示词', multi: true, placeholder: '每行或用 | 分隔，如：\nsunset, warm light\nnight sky, moonlight', quick: ['sunset, warm lighting\nnight sky, moonlight\ncloudy sky, soft light'] },
+  { id: 'prompt_replace', label: '替换提示词', multi: true, hasFind: true, placeholder: '每行或用 | 分隔替换词，如：\nblue dress\nwhite dress\nblack dress', quick: [] },
+  { id: 'scale', label: '提示词引导 (CFG)', placeholder: '逗号或换行分隔，如：4, 5, 6, 7', quick: ['4, 5, 6, 7', '4.5, 5.5, 6.5, 7.5'] },
+  { id: 'steps', label: '步数', placeholder: '如：20, 24, 28', quick: ['20, 24, 28', '18, 23, 28, 36'] },
+  { id: 'cfgRescale', label: '引导重缩放', placeholder: '如：0, 0.1, 0.2, 0.3', quick: ['0, 0.1, 0.2, 0.3'] },
+  { id: 'sampler', label: '采样器', placeholder: '如：Euler A, DPM++ 2M, DPM++ 2S A', quick: ['k_euler_ancestral, k_dpmpp_2m, k_dpmpp_2s_ancestral', 'k_euler, k_euler_ancestral, k_dpmpp_2m_sde'] },
+  { id: 'strength', label: '底图强度', placeholder: '需先设底图，如：0.4, 0.6, 0.8', quick: ['0.4, 0.6, 0.8', '0.5, 0.65, 0.8, 0.9'] },
+  { id: 'seed', label: '指定种子', placeholder: '逗号或换行分隔多个种子', quick: [] },
+  { id: 'char0', label: '角色 1 追加词', multi: true, placeholder: '每行或 | 分隔，给第 1 个启用角色追加词', quick: ['smile, happy\nserious, looking away\nblush, shy'] },
+];
+
+const MULTI_AXES = new Set(['prompt_add', 'prompt_replace', 'char0']);
+
+export function parseAxisValues(raw, type) {
+  if (Array.isArray(raw)) return raw.map((x) => String(x).trim()).filter(Boolean);
+  const sep = MULTI_AXES.has(type) ? /[\r\n|]+/ : /[\r\n|,，;；]+/;
+  return String(raw || '').split(sep).map((x) => x.trim()).filter(Boolean);
+}
+
+function resolveSampler(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return null;
+  const exact = SAMPLERS.find(([id, label]) => id.toLowerCase() === s || label.toLowerCase() === s);
+  if (exact) return exact;
+  const norm = s.replace(/[\s_-]+/g, '');
+  if (norm === 'eulera' || norm === 'eulerancestral') return SAMPLERS[0];
+  if (norm === 'euler') return SAMPLERS[1];
+  if (norm === 'dpm++2sa' || norm === 'dpmpp2sa' || norm === 'dpm++2sancestral') return SAMPLERS[2];
+  if (norm === 'dpm++2msde' || norm === 'dpmpp2msde') return SAMPLERS[3];
+  if (norm === 'dpm++2m' || norm === 'dpmpp2m') return SAMPLERS[4];
+  if (norm === 'dpm++sde' || norm === 'dpmppsde') return SAMPLERS[5];
+  return null;
+}
+
+function cloneForMatrix(baseState) {
+  return {
+    ...baseState,
+    characters: Array.isArray(baseState.characters) ? baseState.characters.map((c) => ({ ...c })) : [],
+    base: baseState.base ? { ...baseState.base } : null,
+    charRefs: Array.isArray(baseState.charRefs) ? [...baseState.charRefs] : [],
+    vibes: Array.isArray(baseState.vibes) ? [...baseState.vibes] : [],
+  };
+}
+
+function shortVal(s, max = 24) {
+  const t = String(s).trim();
+  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+}
+
+function applyAxis(st, axis, rawVal) {
+  const { type, find = '' } = axis;
+  if (type === 'prompt_add') {
+    st.prompt = joinTags(st.prompt, rawVal);
+    return { label: `+${shortVal(rawVal)}` };
+  }
+  if (type === 'prompt_replace') {
+    const key = String(find || '').trim();
+    if (!key) return { error: '「替换提示词」需要填写要查找的关键词' };
+    st.prompt = String(st.prompt || '').split(key).join(rawVal);
+    for (const c of st.characters) {
+      if (c.enabled) c.prompt = String(c.prompt || '').split(key).join(rawVal);
+    }
+    return { label: shortVal(rawVal) };
+  }
+  if (type === 'scale') {
+    const v = Number(rawVal);
+    if (!Number.isFinite(v)) return { error: `CFG 取值无效：${rawVal}` };
+    const n = +clamp(v, 0, 10).toFixed(2);
+    st.scale = n;
+    return { label: `CFG ${n}` };
+  }
+  if (type === 'steps') {
+    const v = Number(rawVal);
+    if (!Number.isFinite(v)) return { error: `步数取值无效：${rawVal}` };
+    const n = clamp(Math.round(v), 1, 50);
+    st.steps = n;
+    return { label: `${n}步` };
+  }
+  if (type === 'cfgRescale') {
+    const v = Number(rawVal);
+    if (!Number.isFinite(v)) return { error: `引导重缩放取值无效：${rawVal}` };
+    const n = +clamp(v, 0, 1).toFixed(2);
+    st.cfgRescale = n;
+    return { label: `RS ${n}` };
+  }
+  if (type === 'sampler') {
+    const found = resolveSampler(rawVal);
+    if (!found) return { error: `不认识的采样器：${rawVal}` };
+    st.sampler = found[0];
+    return { label: found[1] };
+  }
+  if (type === 'strength') {
+    if (!st.base) return { error: '「底图强度」需要先在左侧设置底图' };
+    const v = Number(rawVal);
+    if (!Number.isFinite(v)) return { error: `底图强度取值无效：${rawVal}` };
+    const n = +clamp(v, 0.01, 0.99).toFixed(2);
+    st.base = { ...st.base, strength: n };
+    return { label: `强度 ${n}` };
+  }
+  if (type === 'seed') {
+    const v = Number(rawVal);
+    if (!Number.isFinite(v) || v < 0) return { error: `种子取值无效：${rawVal}` };
+    const n = Math.floor(v) % 4294967296;
+    st.seed = String(n);
+    return { label: `seed ${n}` };
+  }
+  if (type === 'char0') {
+    const target = st.characters.find((c) => c.enabled) || st.characters[0];
+    if (!target) return { error: '「角色 1 追加词」需要先添加一个角色' };
+    target.prompt = joinTags(target.prompt, rawVal);
+    return { label: `角1+${shortVal(rawVal, 18)}` };
+  }
+  return { error: `不支持的参数轴：${type}` };
+}
+
+/**
+ * 构造 1–2 轴参数矩阵的笛卡尔积状态列表（上限 MAX_MATRIX = 64）。
+ * 返回 { items: [{ state, label, x, y }], total, truncated, seed, error }
+ */
+export function buildMatrixStates(baseState, cfg, opts = {}) {
+  const xAxis = cfg?.x || {};
+  const yAxis = cfg?.y && cfg.y.type && cfg.y.type !== 'none' ? cfg.y : null;
+  const xVals = parseAxisValues(xAxis.values, xAxis.type);
+  const yVals = yAxis ? parseAxisValues(yAxis.values, yAxis.type) : [];
+  if (!xVals.length) return { items: [], total: 0, truncated: false, seed: null, error: '请至少填写 X 轴的一个取值' };
+  if (yAxis && !yVals.length) return { items: [], total: 0, truncated: false, seed: null, error: '已启用 Y 轴，请填写至少一个取值（或把 Y 轴设为不启用）' };
+
+  const hasSeedAxis = xAxis.type === 'seed' || yAxis?.type === 'seed';
+  const lockSeed = !!cfg.lockSeed && !hasSeedAxis;
+  let sharedSeed = null;
+  if (lockSeed) {
+    if (baseState.seed !== '' && baseState.seed != null) sharedSeed = String(baseState.seed);
+    else sharedSeed = String(opts.defaultSeed ?? cfg.baseSeed ?? randomSeed());
+  }
+
+  const total = xVals.length * (yVals.length || 1);
+  const items = [];
+  const yLoop = yVals.length ? yVals : [null];
+  for (const yv of yLoop) {
+    for (const xv of xVals) {
+      if (items.length >= MAX_MATRIX) break;
+      const st = cloneForMatrix(baseState);
+      if (sharedSeed != null) st.seed = sharedSeed;
+      const rx = applyAxis(st, xAxis, xv);
+      if (rx.error) return { items: [], total, truncated: false, seed: sharedSeed, error: rx.error };
+      const labels = [rx.label];
+      if (yAxis && yv != null) {
+        const ry = applyAxis(st, yAxis, yv);
+        if (ry.error) return { items: [], total, truncated: false, seed: sharedSeed, error: ry.error };
+        labels.push(ry.label);
+      }
+      items.push({ state: st, label: labels.join(' · '), x: xv, y: yv });
+    }
+    if (items.length >= MAX_MATRIX) break;
+  }
+  return { items, total, truncated: total > MAX_MATRIX, seed: sharedSeed, error: '' };
+}
 
 /**
  * deps: toast, openModal, confirmDialog,
@@ -20,7 +181,14 @@ const STATUS = { wait: '等待', run: '生成中', done: '完成', fail: '失败
  */
 export function createQueue(deps) {
   const Q = { jobs: [], paused: false, active: null, streak: 0, timer: 0 };
-  const ui = { close: null, list: null, head: null, runs: 4 };
+  const ui = {
+    close: null, list: null, head: null, runs: 4, tab: 'single',
+    matrix: {
+      x: { type: 'scale', values: '4, 5, 6, 7', find: '' },
+      y: { type: 'none', values: '', find: '' },
+      lockSeed: true,
+    },
+  };
   const { toast } = deps;
 
   const left = (j) => j.total - j.done;
@@ -111,17 +279,30 @@ export function createQueue(deps) {
   }
 
   function add(count) {
-    const state = deps.freeze();
+    return addState(deps.freeze(), count);
+  }
+
+  /**
+   * 用指定状态入队。批量出不同提示词时，由调用方逐个构造 state 推进来，
+   * 这样不用改动当前画布，也不会互相覆盖。
+   */
+  function addState(state, count, meta = null) {
     const problem = deps.problem(state);
     if (problem) {
       toast(problem, 'error');
       return false;
     }
     const total = clamp(Math.round(count) || 1, 1, MAX_RUNS);
-    Q.jobs.push({ id: uid(), state, total, done: 0, recs: [], spent: 0, status: 'wait', error: '', cost: deps.cost(state), ...deps.describe(state) });
-    if (Q.paused) toast('批量任务现在是暂停状态，点「继续」开始跑', 'info', 3000);
-    changed();
-    schedule();
+    const desc = deps.describe(state);
+    Q.jobs.push({
+      id: uid(), state, total, done: 0, recs: [], spent: 0, status: 'wait', error: '',
+      cost: deps.cost(state), tag: meta?.tag || '', ...desc,
+    });
+    if (Q.paused && !meta?.silent) toast('批量任务现在是暂停状态，点「继续」开始跑', 'info', 3000);
+    if (!meta?.silent) {
+      changed();
+      schedule();
+    }
     return true;
   }
 
@@ -217,6 +398,127 @@ export function createQueue(deps) {
         note));
   }
 
+  function matrixRow() {
+    const baseState = deps.freeze();
+    const baseProblem = deps.problem(baseState);
+    const m = ui.matrix;
+
+    function axisEditor(axisKey, title, allowNone) {
+      const cfg = m[axisKey];
+      const sel = h('select', { class: 'q-axis-sel' });
+      if (allowNone) sel.append(h('option', { value: 'none' }, '不启用（仅单轴）'));
+      for (const a of MATRIX_AXES) sel.append(h('option', { value: a.id }, a.label));
+      sel.value = cfg.type;
+
+      const findInp = h('input', {
+        type: 'text', class: 'q-axis-find', value: cfg.find || '',
+        placeholder: '查找原提示词里的关键词（如 red dress）', spellcheck: 'false',
+        oninput: () => { cfg.find = findInp.value; paintPreview(); },
+      });
+      const valInp = h('textarea', {
+        class: 'q-axis-val', rows: 2, value: cfg.values || '', spellcheck: 'false',
+        oninput: () => { cfg.values = valInp.value; paintPreview(); },
+      });
+      const quickBox = h('div', { class: 'q-quick' });
+      const body = h('div', { class: 'q-axis-body' }, findInp, valInp, quickBox);
+
+      const syncAxis = () => {
+        const meta = MATRIX_AXES.find((a) => a.id === cfg.type);
+        body.hidden = cfg.type === 'none';
+        if (!meta) return;
+        findInp.hidden = !meta.hasFind;
+        valInp.placeholder = meta.placeholder;
+        quickBox.replaceChildren(...(meta.quick || []).map((preset) => h('button', {
+          type: 'button', class: 'btn ghost small',
+          onclick: () => { cfg.values = preset; valInp.value = preset; paintPreview(); },
+        }, preset.replace(/\n/g, ' | ').slice(0, 28))));
+        quickBox.hidden = !(meta.quick && meta.quick.length);
+      };
+
+      sel.addEventListener('change', () => {
+        cfg.type = sel.value;
+        syncAxis();
+        paintPreview();
+      });
+      syncAxis();
+      return h('div', { class: 'q-axis' },
+        h('div', { class: 'q-axis-head' }, h('b', {}, title), sel),
+        body);
+    }
+
+    const lockChk = h('input', {
+      type: 'checkbox', checked: !!m.lockSeed,
+      onchange: () => { m.lockSeed = lockChk.checked; paintPreview(); },
+    });
+    const note = h('div', { class: 'q-preview' });
+    const goBtn = h('button', { class: 'btn primary small', type: 'button' }, icon('grid', 14), '批量加入队列');
+
+    const buildPreview = (seedOverride) => buildMatrixStates(baseState, m, { defaultSeed: seedOverride ?? 123456789 });
+
+    function paintPreview() {
+      if (baseProblem) {
+        note.textContent = baseProblem;
+        note.className = 'q-preview warn';
+        goBtn.disabled = true;
+        return;
+      }
+      const res = buildPreview();
+      if (res.error) {
+        note.textContent = res.error;
+        note.className = 'q-preview warn';
+        goBtn.disabled = true;
+        return;
+      }
+      const n = res.items.length;
+      const imgs = res.items.reduce((sum, it) => sum + (it.state.nSamples || 1), 0);
+      let anlas = 0;
+      let anyUnknown = false;
+      for (const it of res.items) {
+        const c = deps.cost(it.state);
+        if (c) anlas += c.anlas;
+        else anyUnknown = true;
+      }
+      const parts = [`将入队 ${n} 组（共 ${imgs} 张）`];
+      if (!anyUnknown) parts.push(anlas ? `约 ${anlasText(anlas)}` : '免费 / 走额度');
+      if (res.truncated) parts.push(`已按上限 ${MAX_MATRIX} 组截断（原 ${res.total} 组）`);
+      const bal = deps.anlas();
+      const over = !anyUnknown && bal != null && anlas + stats().need > bal;
+      if (over) parts.push('超过当前余额');
+      note.textContent = parts.join(' · ');
+      note.className = `q-preview${over || res.truncated ? ' warn' : ''}`;
+      goBtn.disabled = !n;
+      goBtn.lastChild.textContent = `批量加入队列 (${n} 组)`;
+    }
+
+    goBtn.addEventListener('click', () => {
+      const fresh = deps.freeze();
+      const res = buildMatrixStates(fresh, m);
+      if (res.error) {
+        toast(res.error, 'error');
+        return;
+      }
+      let added = 0;
+      for (const it of res.items) {
+        if (addState(it.state, 1, { tag: it.label, silent: true })) added++;
+      }
+      if (added) {
+        if (Q.paused) toast('批量任务现在是暂停状态，点「继续」开始跑', 'info', 3000);
+        changed();
+        schedule();
+        toast(`已加入 ${added} 组变参任务${res.seed ? `（锁定种子 ${res.seed}）` : ''}`, 'ok', 2800);
+      }
+    });
+
+    paintPreview();
+    return h('div', { class: 'q-matrix' },
+      h('div', { class: 'q-axes' }, axisEditor('x', 'X 轴（必选）', false), axisEditor('y', 'Y 轴（可选）', true)),
+      h('div', { class: 'q-matrix-foot' },
+        h('label', { class: 'check' }, lockChk, h('span', {}, '锁定相同种子（纯参数对比）')),
+        h('span', { class: 'grow' }),
+        note,
+        goBtn));
+  }
+
   function jobRow(j) {
     const i = Q.jobs.indexOf(j);
     const active = Q.active === j;
@@ -227,6 +529,7 @@ export function createQueue(deps) {
       h('div', { class: 'q-main' },
         h('div', { class: 'q-line' },
           h('span', { class: `q-st ${status}` }, active ? `${STATUS.run} ${j.done + 1}/${j.total}` : STATUS[status]),
+          j.tag ? h('span', { class: 'q-tag', title: j.tag }, j.tag) : null,
           h('span', { class: 'q-title', title: j.title }, j.title || '（无提示词）')),
         h('small', { class: 'q-sub' },
           `${j.sub} · ${j.done}/${j.total} 次`,
@@ -265,18 +568,30 @@ export function createQueue(deps) {
   function paint() {
     if (!ui.close) return;
     ui.head.replaceChildren(headRow());
-    ui.list.replaceChildren(...(Q.jobs.length ? Q.jobs.map(jobRow) : [h('p', { class: 'faint q-empty' }, '还没有任务。上面设好次数，点「加入队列」。提示词里的 __随机词__ 每次都会重新抽。')]));
+    ui.list.replaceChildren(...(Q.jobs.length ? Q.jobs.map(jobRow) : [h('p', { class: 'faint q-empty' }, '还没有任务。上面设好次数或变参矩阵，点「加入队列」。提示词里的 __随机词__ 每次都会重新抽。')]));
   }
 
   function open() {
     if (ui.close) return;
     ui.head = h('div');
     ui.list = h('div', { class: 'q-list' });
+    const pane = h('div');
+    const tabs = h('div', { class: 'seg small q-tabs' });
+    const setTab = (t) => {
+      ui.tab = t;
+      for (const b of tabs.children) b.classList.toggle('on', b.dataset.t === t);
+      pane.replaceChildren(t === 'matrix' ? matrixRow() : addRow());
+    };
+    tabs.append(
+      h('button', { type: 'button', 'data-t': 'single', onclick: () => setTab('single') }, '单组排队'),
+      h('button', { type: 'button', 'data-t': 'matrix', onclick: () => setTab('matrix') }, '变参矩阵 (XYZ)'),
+    );
+    setTab(ui.tab);
     ui.close = deps.openModal({
       title: '批量任务',
       wide: true,
       cls: 'queue-modal',
-      body: h('div', { class: 'q-wrap' }, addRow(), ui.head, ui.list),
+      body: h('div', { class: 'q-wrap' }, tabs, pane, ui.head, ui.list),
       onClose: () => { ui.close = null; },
     });
     paint();
@@ -293,5 +608,5 @@ export function createQueue(deps) {
     if (pending().length) e.preventDefault();
   });
 
-  return { open, add, reset, badge, isRunning: () => !!Q.active, setPaused, stats, jobs: () => Q.jobs };
+  return { open, add, addState, reset, badge, isRunning: () => !!Q.active, setPaused, stats, jobs: () => Q.jobs };
 }

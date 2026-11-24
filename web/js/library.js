@@ -7,12 +7,15 @@ const MAX_SNAPSHOTS = 200;
 const MAX_AUTO = 5;
 const str = (v, n = 20000) => (typeof v === 'string' ? v.slice(0, n) : '');
 
-function normLib(d) {
+export function normLib(d) {
   d = d && typeof d === 'object' ? d : {};
   const cats = Array.isArray(d.cats) ? d.cats.filter((c) => c && c.id && c.name).map((c) => ({ id: str(c.id, 40), name: str(c.name, 40) }))
     : DEFAULT_CATS.map(([id, name]) => ({ id, name }));
-  const items = (Array.isArray(d.items) ? d.items : []).filter((x) => x && x.id && x.text)
-    .map((x) => ({ id: str(x.id, 40), text: str(x.text), title: str(x.title, 80), cat: str(x.cat, 40), at: +x.at || 0 }));
+  const items = (Array.isArray(d.items) ? d.items : [])
+    .filter((x) => x && x.id && (str(x.text).trim() || str(x.neg).trim()))
+    .map((x) => ({
+      id: str(x.id, 40), text: str(x.text), neg: str(x.neg), title: str(x.title, 80), cat: str(x.cat, 40), at: +x.at || 0,
+    }));
   const presets = (Array.isArray(d.presets) ? d.presets : []).filter((x) => x && x.id)
     .map((x) => ({
       id: str(x.id, 40), name: str(x.name, 60), pos: str(x.pos), neg: str(x.neg), pin: !!x.pin, at: +x.at || 0,
@@ -20,6 +23,50 @@ function normLib(d) {
       on: !!x.on, posEnd: !!x.posEnd, negEnd: !!x.negEnd,
     }));
   return { v: 1, cats, items, presets };
+}
+
+/**
+ * 决定一条收藏点击后插入/移出到哪些输入框：
+ * - 只有正面：插到当前选中的目标框（正面 / 负面 / 角色 N），兼容原有行为；
+ * - 只有负面：选角色时插到该角色的负面框，选主正面或主负面时都插到主负面框；
+ * - 正面+负面：同时插到对应范围的正面框和负面框（主提示词或该角色）。
+ */
+export function favPlan(item, target, targets = []) {
+  const pos = (item?.text || '').trim();
+  const neg = (item?.neg || '').trim();
+  if (!target || (!pos && !neg)) return { ops: [], label: '' };
+  const mainPos = targets.find((x) => x.id === 'prompt');
+  const mainNeg = targets.find((x) => x.id === 'negative');
+  if (pos && !neg) return { ops: [{ ta: target.ta, text: pos }], label: target.label };
+  const isChar = !!target.negTa && target.id !== 'prompt';
+  if (!pos && neg) {
+    const negTa = isChar ? target.negTa : (target.id === 'negative' ? target.ta : (target.negTa || mainNeg?.ta || target.ta));
+    const label = isChar ? `${target.label}负面` : '负面';
+    return { ops: negTa ? [{ ta: negTa, text: neg }] : [], label };
+  }
+  if (isChar) {
+    return {
+      ops: [{ ta: target.ta, text: pos }, { ta: target.negTa, text: neg }],
+      label: `${target.label}（正面 + 负面）`,
+    };
+  }
+  const posTa = target.id === 'prompt' ? target.ta : (mainPos?.ta || target.ta);
+  const negTa = target.id === 'negative' ? target.ta : (target.negTa || mainNeg?.ta);
+  const ops = [{ ta: posTa, text: pos }];
+  if (negTa && negTa !== posTa) ops.push({ ta: negTa, text: neg });
+  return { ops, label: ops.length > 1 ? '正面 + 负面' : target.label };
+}
+
+/** 从分类池里挑随机词（正面抽 text，负面抽 neg；都没有时回退另一侧） */
+export function pickFromPool(pool, side = 'pos', rand = Math.random) {
+  if (!pool?.length) return '';
+  const primary = side === 'neg' ? 'neg' : 'text';
+  const fallback = side === 'neg' ? 'text' : 'neg';
+  const list = pool.filter((x) => (x[primary] || '').trim());
+  const src = list.length ? list : pool.filter((x) => (x[fallback] || '').trim());
+  if (!src.length) return '';
+  const picked = src[Math.floor(rand() * src.length)];
+  return (picked[primary] || '').trim() || (picked[fallback] || '').trim();
 }
 
 const edgeTrim = (t) => (t || '').trim().replace(/^[\s,]+|[\s,]+$/g, '');
@@ -211,36 +258,41 @@ export function createLibrary(deps) {
 
   // ---------- 对外 ----------
 
-  function pickWild(name) {
+  function pickWild(name, side = 'pos') {
     if (lib.state !== 'ready') return null;
     const cat = lib.data.cats.find((c) => c.name.toLowerCase() === name.trim().toLowerCase());
     if (!cat) return null;
-    const pool = lib.data.items.filter((x) => x.cat === cat.id);
-    return pool.length ? pool[Math.floor(Math.random() * pool.length)].text : '';
+    return pickFromPool(lib.data.items.filter((x) => x.cat === cat.id), side);
   }
 
-  function addFavorite(text, cat) {
-    text = text.trim();
-    if (!text) return;
-    const key = splitPrompt(text).map(segKey).join(',');
-    const dup = lib.data.items.find((x) => x.cat === cat && splitPrompt(x.text).map(segKey).join(',') === key);
+  const normFavInput = (input) => (typeof input === 'string'
+    ? { text: input.trim(), neg: '', title: '' }
+    : { text: str(input?.text).trim(), neg: str(input?.neg).trim(), title: str(input?.title, 80).trim() });
+  const favKey = (text, neg) => `${splitPrompt(text || '').map(segKey).join(',')}|${splitPrompt(neg || '').map(segKey).join(',')}`;
+
+  function addFavorite(input, cat) {
+    const { text, neg, title } = normFavInput(input);
+    if (!text && !neg) return;
+    const key = favKey(text, neg);
+    const dup = lib.data.items.find((x) => x.cat === cat && favKey(x.text, x.neg) === key);
     if (dup) return toast(`「${catName(cat) || '未分类'}」里已经有了`);
-    const item = { id: uid(), text, title: '', cat, at: Date.now() };
+    const item = { id: uid(), text, neg, title, cat, at: Date.now() };
     if (lib.mutate((d) => { if (!d.items.some((x) => x.id === item.id)) d.items.unshift(item); })) {
       toast(`已收藏到「${catName(cat) || '未分类'}」`, 'ok');
     }
   }
 
-  /** 点收藏按钮：弹出分类菜单选一个 */
-  function quickFavorite(text, anchor) {
-    if (!text?.trim()) return;
+  /** 点收藏按钮：弹出分类菜单选一个；input 可传字符串或 { text, neg, title } */
+  function quickFavorite(input, anchor) {
+    const { text, neg } = normFavInput(input);
+    if (!text && !neg) return;
     if (lib.state !== 'ready') {
       if (lib.state !== 'loading') lib.load();
       return onError('词库还没载入，稍后再试');
     }
     deps.openMenu(anchor, [
-      ...lib.data.cats.map((c) => ({ label: c.name, hint: `${lib.data.items.filter((x) => x.cat === c.id).length}`, run: () => addFavorite(text, c.id) })),
-      { label: '未分类', run: () => addFavorite(text, '') },
+      ...lib.data.cats.map((c) => ({ label: c.name, hint: `${lib.data.items.filter((x) => x.cat === c.id).length}`, run: () => addFavorite(input, c.id) })),
+      { label: '未分类', run: () => addFavorite(input, '') },
     ]);
   }
 
@@ -378,13 +430,19 @@ export function createLibrary(deps) {
     const { cats, items } = lib.data;
     const q = ui.q.trim().toLowerCase();
     const inCat = (x) => ui.cat === 'all' || x.cat === ui.cat || (ui.cat === '' && !cats.some((c) => c.id === x.cat));
-    const list = items.filter((x) => inCat(x) && (!q || x.text.toLowerCase().includes(q) || x.title.toLowerCase().includes(q) || deps.cnOf(x.text).includes(q)));
+    const list = items.filter((x) => inCat(x) && (!q
+      || x.text.toLowerCase().includes(q)
+      || (x.neg || '').toLowerCase().includes(q)
+      || x.title.toLowerCase().includes(q)
+      || deps.cnOf(x.text).includes(q)
+      || (x.neg && deps.cnOf(x.neg).includes(q))));
     const count = (id) => items.filter((x) => (id === '' ? !cats.some((c) => c.id === x.cat) : x.cat === id)).length;
+    const ts = deps.targets();
     const t = findTarget();
     const curCat = cats.find((c) => c.id === ui.cat);
 
     const tools = h('div', { class: 'lib-tools' }, search,
-      h('button', { type: 'button', class: 'btn small primary', onclick: () => { ui.edit = { id: null, text: '', title: '', cat: curCat ? curCat.id : '' }; paint(); } }, icon('plus', 14), '新建'),
+      h('button', { type: 'button', class: 'btn small primary', onclick: () => { ui.edit = { id: null, text: '', neg: '', title: '', cat: curCat ? curCat.id : '' }; paint(); } }, icon('plus', 14), '新建'),
       h('button', { type: 'button', class: `btn small ghost${ui.sel ? ' on' : ''}`, onclick: () => { ui.sel = ui.sel ? null : new Set(); paint(); } }, ui.sel ? '完成' : '批量'),
       h('button', { type: 'button', class: 'icon-btn', title: '导入 / 导出', onclick: (e) => ioMenu(e.currentTarget) }, icon('download', 16)));
 
@@ -403,26 +461,33 @@ export function createLibrary(deps) {
       h('button', { type: 'button', class: 'btn small ghost danger', onclick: () => deleteCat(curCat) }, '删除分类')) : null;
 
     const rows = list.map((x) => {
-      const isIn = t && containsAll(t.ta.value, x.text);
-      const cn = deps.cnOf(x.text);
+      const plan = favPlan(x, t, ts);
+      const isIn = plan.ops.length > 0 && plan.ops.every((o) => containsAll(o.ta.value, o.text));
+      const hasNeg = !!(x.neg || '').trim();
+      const cn = hasNeg ? '' : deps.cnOf(x.text);
       const checked = ui.sel?.has(x.id);
       return h('div', {
         class: `lib-row${isIn ? ' in' : ''}${checked ? ' sel' : ''}`, 'data-id': x.id,
-        title: ui.sel ? '' : isIn ? '已在提示词里，点击移除' : `点击插入到「${t?.label}」`,
+        title: ui.sel ? '' : isIn ? `已在「${plan.label}」里，点击移除` : `点击插入到「${plan.label || t?.label}」`,
         onclick: (e) => {
           if (e.target.closest('button')) return;
           if (ui.sel) { checked ? ui.sel.delete(x.id) : ui.sel.add(x.id); return paint(); }
-          insert(x.text, isIn);
+          applyFav(x, isIn);
         },
       },
       ui.sel ? h('input', { type: 'checkbox', checked, tabindex: -1 }) : h('span', { class: 'lib-mark' }, icon(isIn ? 'check' : 'plus', 14)),
       h('div', { class: 'lib-main' },
         x.title ? h('b', {}, x.title) : null,
-        h('span', { class: 'lib-text' }, x.text),
+        hasNeg
+          ? [
+              x.text ? h('span', { class: 'lib-text fav-line' }, h('em', {}, '正面'), x.text) : null,
+              h('span', { class: 'lib-text fav-line' }, h('em', { class: 'neg' }, '负面'), x.neg),
+            ]
+          : h('span', { class: 'lib-text' }, x.text),
         cn ? h('small', {}, cn) : null),
       ui.cat === 'all' && catName(x.cat) ? h('span', { class: 'lib-cat' }, catName(x.cat)) : null,
       ui.sel ? null : h('span', { class: 'lib-acts' },
-        h('button', { type: 'button', class: 'icon-btn', title: '编辑', onclick: () => { ui.edit = { ...x }; paint(); } }, icon('edit', 14)),
+        h('button', { type: 'button', class: 'icon-btn', title: '编辑', onclick: () => { ui.edit = { neg: '', ...x }; paint(); } }, icon('edit', 14)),
         h('button', { type: 'button', class: 'icon-btn', title: '删除', onclick: () => lib.mutate((d) => { d.items = d.items.filter((y) => y.id !== x.id); }) }, icon('trash', 14))));
     });
 
@@ -455,6 +520,16 @@ export function createLibrary(deps) {
     paint();
   }
 
+  function applyFav(item, remove = false) {
+    const ts = deps.targets();
+    const t = findTarget();
+    const plan = favPlan(item, t, ts);
+    if (!plan.ops.length) return;
+    for (const o of plan.ops) deps.editPrompt(o.ta, remove ? removeFrom(o.ta.value, o.text) : addTo(o.ta.value, o.text));
+    toast(remove ? `已从「${plan.label}」移除` : `已加到「${plan.label}」`);
+    paint();
+  }
+
   function moveSel(cat) {
     const ids = new Set(ui.sel);
     ui.sel = new Set();
@@ -463,16 +538,23 @@ export function createLibrary(deps) {
 
   function favForm() {
     const e = ui.edit;
-    const text = h('textarea', { class: 'tag-input', rows: 3, spellcheck: 'false', value: e.text, placeholder: '提示词，如 white dress, frills, ribbon' });
-    const title = h('input', { type: 'text', value: e.title, placeholder: '备注名（可选）' });
+    const text = h('textarea', { class: 'tag-input', rows: 3, spellcheck: 'false', value: e.text || '', placeholder: '正面提示词（可选），如 white dress, frills, ribbon' });
+    const neg = h('textarea', { class: 'tag-input neg', rows: 2, spellcheck: 'false', value: e.neg || '', placeholder: '负面提示词（可选），如 lowres, extra fingers' });
+    const title = h('input', { type: 'text', value: e.title || '', placeholder: '备注名（可选）' });
     const cat = h('select', {}, h('option', { value: '' }, '未分类'), ...lib.data.cats.map((c) => h('option', { value: c.id, selected: c.id === e.cat }, c.name)));
     cat.value = e.cat;
+    const ts = deps.targets();
     const t = findTarget();
-    queueMicrotask(() => text.focus());
+    const isChar = !!t?.negTa && t.id !== 'prompt';
+    const fillPosTa = isChar ? t.ta : ts.find((x) => x.id === 'prompt')?.ta;
+    const fillNegTa = isChar ? t.negTa : (t?.negTa || ts.find((x) => x.id === 'negative')?.ta);
+    const fillLabel = isChar ? `填入${t.label}` : '填入当前正负面';
+    queueMicrotask(() => (e.neg && !e.text ? neg : text).focus());
     const saveIt = () => {
       const v = text.value.trim();
-      if (!v) return toast('提示词不能为空', 'error');
-      const item = { id: e.id || uid(), text: v, title: title.value.trim(), cat: cat.value, at: e.at || Date.now() };
+      const nv = neg.value.trim();
+      if (!v && !nv) return toast('正面和负面至少填一个', 'error');
+      const item = { id: e.id || uid(), text: v, neg: nv, title: title.value.trim(), cat: cat.value, at: e.at || Date.now() };
       ui.edit = null;
       lib.mutate((d) => {
         const i = d.items.findIndex((x) => x.id === item.id);
@@ -480,11 +562,17 @@ export function createLibrary(deps) {
         else d.items.unshift(item);
       });
     };
-    text.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); saveIt(); } });
+    const onKey = (ev) => { if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); saveIt(); } };
+    text.addEventListener('keydown', onKey);
+    neg.addEventListener('keydown', onKey);
     return h('div', { class: 'lib-form' },
-      text,
+      h('div', { class: 'lib-form-row' }, h('span', { class: 'muted' }, '正面')), text,
+      h('div', { class: 'lib-form-row' }, h('span', { class: 'muted' }, '负面')), neg,
       h('div', { class: 'lib-form-row' }, title, cat,
-        t ? h('button', { type: 'button', class: 'btn small ghost', title: `用「${t.label}」的内容填入`, onclick: () => { text.value = t.ta.value; } }, `填入${t.label}`) : null,
+        fillPosTa || fillNegTa ? h('button', {
+          type: 'button', class: 'btn small ghost', title: `用${isChar ? `「${t.label}」` : '当前编辑框'}的正面 / 负面提示词填入`,
+          onclick: () => { if (fillPosTa) text.value = fillPosTa.value; if (fillNegTa) neg.value = fillNegTa.value; },
+        }, fillLabel) : null,
         h('span', { class: 'grow' }),
         h('button', { type: 'button', class: 'btn small ghost', onclick: () => { ui.edit = null; paint(); } }, '取消'),
         h('button', { type: 'button', class: 'btn small primary', onclick: saveIt }, '保存')));
@@ -551,11 +639,12 @@ export function createLibrary(deps) {
         if (!x) d.cats.push((x = { id: c.id && !d.cats.some((y) => y.id === c.id) ? c.id : uid(), name: c.name }));
         catMap.set(c.id, x.id);
       }
-      const have = new Set(d.items.map((x) => `${x.cat}|${x.text}`));
+      const have = new Set(d.items.map((x) => `${x.cat}|${x.text}|${x.neg || ''}`));
       for (const x of src.items) {
         const cat = catMap.get(x.cat) || '';
-        if (have.has(`${cat}|${x.text}`)) continue;
-        have.add(`${cat}|${x.text}`);
+        const k = `${cat}|${x.text}|${x.neg || ''}`;
+        if (have.has(k)) continue;
+        have.add(k);
         d.items.push({ ...x, id: d.items.some((y) => y.id === x.id) ? uid() : x.id, cat });
         added++;
       }
@@ -719,25 +808,26 @@ export function createLibrary(deps) {
         const d = lib.data;
         return {
           categories: d.cats.map((c) => ({ name: c.name, count: d.items.filter((x) => x.cat === c.id).length, wildcard: `__${c.name}__` })),
-          favorites: d.items.filter((x) => hit(q, x.text, x.title, catName(x.cat))).slice(0, limit)
-            .map((x) => ({ text: x.text, title: x.title || undefined, category: catName(x.cat) || '未分类' })),
+          favorites: d.items.filter((x) => hit(q, x.text, x.neg, x.title, catName(x.cat))).slice(0, limit)
+            .map((x) => ({ text: x.text || undefined, negative: x.neg || undefined, title: x.title || undefined, category: catName(x.cat) || '未分类' })),
           presets: d.presets.filter((p) => hit(q, p.name, p.pos, p.neg)).slice(0, limit)
             .map((p) => ({ name: p.name, positive: p.pos, negative: p.neg, enabled: p.on, positive_position: p.posEnd ? 'suffix' : 'prefix', negative_position: p.negEnd ? 'suffix' : 'prefix', pinned: p.pin })),
         };
       },
-      favorite(text, category = '') {
+      favorite(text, category = '', negative = '') {
         need(lib, '词库');
-        text = String(text || '').trim();
-        if (!text) throw new Error('要收藏的内容是空的');
+        const pos = String(text || '').trim();
+        const neg = String(negative || '').trim();
+        if (!pos && !neg) throw new Error('要收藏的内容是空的');
         let cat = '';
         if (category && category !== '未分类') {
           const c = lib.data.cats.find((x) => x.name.toLowerCase() === String(category).trim().toLowerCase());
           if (!c) throw new Error(`没有「${category}」这个分类，现有分类：${lib.data.cats.map((x) => x.name).join('、') || '无'}`);
           cat = c.id;
         }
-        const key = splitPrompt(text).map(segKey).join(',');
-        if (lib.data.items.some((x) => x.cat === cat && splitPrompt(x.text).map(segKey).join(',') === key)) return { saved: false, reason: '这个分类里已经有了' };
-        const item = { id: uid(), text, title: '', cat, at: Date.now() };
+        const key = favKey(pos, neg);
+        if (lib.data.items.some((x) => x.cat === cat && favKey(x.text, x.neg) === key)) return { saved: false, reason: '这个分类里已经有了' };
+        const item = { id: uid(), text: pos, neg, title: '', cat, at: Date.now() };
         if (!lib.mutate((d) => { if (!d.items.some((x) => x.id === item.id)) d.items.unshift(item); })) throw new Error('词库保存失败');
         return { saved: true, category: catName(cat) || '未分类' };
       },

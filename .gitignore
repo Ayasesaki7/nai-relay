@@ -12,3 +12,13 @@ certs/
 # 各自服务器的部署配置与记录，不公开
 compose.server.yml
 DEPLOYMENT.server.md
+
+# 私有扩展与本地会话规则，不开源
+app/unlock.py
+tests/test_unlock*.py
+docs/agent-prompt.md
+agents.md
+AGENTS.md
+todo.md
+.dsh-tmp/
+_diag/

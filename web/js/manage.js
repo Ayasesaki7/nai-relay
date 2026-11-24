@@ -1,7 +1,7 @@
 import { h, safeStorage } from './util.js';
 const $ = (selector) => document.querySelector(selector);
 const storage = 'nai-studio:key';
-let key = safeStorage(storage) || '', state = null, busy = false;
+let key = safeStorage(storage) || '', state = null, statsData = null, statsWin = 'today', busy = false;
 
 function notice(text, error = false) {
   $('#notice').textContent = text;
@@ -10,6 +10,7 @@ function notice(text, error = false) {
 }
 function showLogin() {
   state = null;
+  statsData = null;
   $('#dashboard').hidden = true;
   $('#auth').hidden = false;
   $('#logout').hidden = true;
@@ -51,6 +52,69 @@ function subscription(value) {
   const anlas = typeof steps === 'number' ? steps : (steps?.fixedTrainingStepsLeft || 0) + (steps?.purchasedTrainingSteps || 0);
   $('#subscription').textContent = `${names[value.tier] || '未知等级'} · ${value.active ? '订阅有效' : '未激活订阅'} · Anlas ${anlas.toLocaleString()}${value.checked_at ? ' · ' + new Date(value.checked_at).toLocaleString() : ''}`;
 }
+function paintGelbooru(gb) {
+  const el = $('#gb-status');
+  const clearBtn = $('#gb-clear');
+  if (!gb?.configured) {
+    el.replaceChildren(h('span', { class: 'badge-warn' }, '未配置'), ' · 灵感画廊中的 Gelbooru 暂不可用（Danbooru / Safebooru 正常可用）。');
+    clearBtn.disabled = true;
+    return;
+  }
+  const src = gb.source === 'panel' ? '管理面板配置' : '环境变量 .env';
+  el.replaceChildren(
+    h('span', { class: 'badge-ok' }, '已启用'),
+    `（${src}）· User ID: `, h('code', {}, gb.user_id),
+    ' · API Key: ', h('code', {}, gb.key_masked),
+  );
+  $('#gb-uid').value = gb.user_id || '';
+  clearBtn.disabled = gb.source !== 'panel';
+}
+function paintStats() {
+  if (!statsData) return;
+  for (const b of $('#stats-win').children) b.classList.toggle('on', b.dataset.win === statsWin);
+  $('#stats-at').textContent = statsData.generated_at ? `更新于 ${statsData.generated_at}` : '';
+  const win = statsData.windows?.[statsWin] || { total: {}, users: [] };
+  const t = win.total || {};
+  const totalReq = (t.total_ok || 0) + (t.total_err || 0);
+  const okRate = totalReq ? `${((1 - (t.fail_rate || 0)) * 100).toFixed(1)}%` : '—';
+  const kpi = (label, val, sub = '') => h('div', { class: 'kpi' }, h('small', {}, label), h('b', {}, val), sub ? h('span', { class: 'sub' }, sub) : null);
+  $('#stats-kpis').replaceChildren(
+    kpi('生图请求', `${t.gen_ok || 0}`, t.gen_err ? `失败 ${t.gen_err} 次` : '全部成功'),
+    kpi('估算产出张数', `${t.images || 0}`, '按请求 n_samples 统计'),
+    kpi('放大 / 导演 / 编码', `${t.tool_ok || 0}`, t.tool_err ? `失败 ${t.tool_err} 次` : '正常'),
+    kpi('助手调用', `${t.agent_ok || 0}`, t.agent_err ? `失败 ${t.agent_err} 次` : '正常'),
+    kpi('整体成功率', okRate, totalReq ? `平均耗时 ${t.avg_dur || 0}s` : '暂无记录'),
+  );
+  const rows = (win.users || []).map((u) => {
+    const pct = `${((u.fail_rate || 0) * 100).toFixed(1)}%`;
+    const cls = u.fail_rate >= 0.2 ? 'badge-bad' : u.fail_rate > 0 ? 'badge-warn' : 'badge-ok';
+    return h('tr', {},
+      h('td', {}, h('b', {}, u.user)),
+      h('td', {}, `${u.gen_ok}${u.gen_err ? ` (+${u.gen_err} 失败)` : ''}`),
+      h('td', {}, `${u.images}`),
+      h('td', {}, `${u.tool_ok}${u.tool_err ? ` (+${u.tool_err} 失败)` : ''}`),
+      h('td', {}, `${u.agent_ok}${u.agent_err ? ` (+${u.agent_err} 失败)` : ''}`),
+      h('td', { class: cls }, pct),
+      h('td', {}, u.avg_dur ? `${u.avg_dur}s` : '—'),
+      h('td', {}, h('code', {}, u.last_at || '—')),
+    );
+  });
+  $('#stats-users').replaceChildren(...(rows.length ? rows : [h('tr', {}, h('td', { colspan: 8, class: 'muted' }, '当前时间段还没有请求记录。'))]));
+  const errs = statsData.recent_errors || [];
+  $('#stats-errs-wrap').hidden = !errs.length;
+  if (errs.length) {
+    $('#stats-errs-sum').textContent = `近期失败记录（最近 ${errs.length} 条）`;
+    $('#stats-errs').replaceChildren(...errs.map((e) => h('li', {},
+      h('span', { class: 't' }, e.time),
+      h('span', { class: 'u' }, e.user),
+      `${e.path || e.kind} [${e.status ?? 'err'}] ${e.error || ''}`,
+    )));
+  }
+}
+async function loadStats() {
+  statsData = await api('/stats');
+  paintStats();
+}
 function secret(name, value) {
   $('#secret-name').textContent = name;
   $('#secret-value').value = value;
@@ -65,6 +129,7 @@ async function load() {
   $('#pst-mask').textContent = state.upstream;
   $('#owner-name').textContent = state.keys.find((item) => item.id === state.current_id)?.name + ' · 管理员';
   subscription(state.subscription);
+  paintGelbooru(state.gelbooru);
   $('#keys').replaceChildren();
   for (const item of state.keys) {
     const actions = h('div', { class: 'row' });
@@ -102,7 +167,7 @@ async function check() {
 }
 $('#login').onsubmit = run(async () => {
   key = $('#login-key').value.trim();
-  try { await load(); await check(); } finally { $('#login-key').value = ''; }
+  try { await load(); await Promise.all([check(), loadStats()]); } finally { $('#login-key').value = ''; }
 });
 $('#upstream').onsubmit = run(async () => {
   try {
@@ -116,6 +181,28 @@ $('#create').onsubmit = run(async () => {
     $('#new-name').value = ''; await load(); secret(result.name, result.key);
   } finally { $('#custom-key').value = ''; }
 });
+$('#booru-form').onsubmit = run(async () => {
+  try {
+    const result = await api('/booru', { user_id: $('#gb-uid').value.trim(), api_key: $('#gb-key').value.trim() });
+    paintGelbooru(result.gelbooru);
+    notice('Gelbooru 配置已保存，灵感画廊立即生效。');
+  } finally { $('#gb-key').value = ''; }
+});
+$('#gb-clear').onclick = run(async () => {
+  if (!confirm('清除管理面板里保存的 Gelbooru API Key？')) return;
+  const result = await api('/booru', { user_id: '', api_key: '' });
+  $('#gb-uid').value = '';
+  $('#gb-key').value = '';
+  paintGelbooru(result.gelbooru);
+  notice('已清除管理面板里的 Gelbooru 配置。');
+});
+$('#stats-win').onclick = (e) => {
+  const b = e.target.closest('button[data-win]');
+  if (!b) return;
+  statsWin = b.dataset.win;
+  paintStats();
+};
+$('#stats-refresh').onclick = run(loadStats);
 $('#check').onclick = run(check);
 $('#close').onclick = () => $('#secret').close();
 $('#secret').addEventListener('close', () => { $('#secret-value').value = ''; });
@@ -124,4 +211,4 @@ $('#copy').onclick = run(async () => {
   catch { $('#secret-value').select(); notice('请使用复制快捷键复制所选 Key。'); }
 });
 $('#logout').onclick = () => { key = ''; safeStorage(storage, null); showLogin(); };
-if (key) run(async () => { await load(); await check(); })();
+if (key) run(async () => { await load(); await Promise.all([check(), loadStats()]); })();

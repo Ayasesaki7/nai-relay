@@ -1,6 +1,8 @@
 import asyncio
+from datetime import datetime, timedelta
 import json
 import os
+from pathlib import Path
 import re
 
 import httpx
@@ -13,6 +15,124 @@ from . import config
 def bearer(request):
     token = request.headers.get('authorization', '').strip()
     return token[7:].strip() if token[:7].lower() == 'bearer ' else token
+
+
+_LOG_LINE = re.compile(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+(\{.*\})$')
+_GEN_PATHS = {'/ai/generate-image', '/ai/generate-image-stream'}
+_TOOL_PATHS = {'/ai/upscale', '/ai/augment-image', '/ai/encode-vibe', '/ai/annotate-image'}
+
+
+def _empty_bucket():
+    return {
+        'gen_ok': 0, 'gen_err': 0, 'images': 0,
+        'tool_ok': 0, 'tool_err': 0,
+        'agent_ok': 0, 'agent_err': 0,
+        'dur_sum': 0.0, 'dur_n': 0, 'last_at': '',
+    }
+
+
+def _finalize_bucket(b):
+    total_ok = b['gen_ok'] + b['tool_ok'] + b['agent_ok']
+    total_err = b['gen_err'] + b['tool_err'] + b['agent_err']
+    total = total_ok + total_err
+    return {
+        'gen_ok': b['gen_ok'], 'gen_err': b['gen_err'], 'images': b['images'],
+        'tool_ok': b['tool_ok'], 'tool_err': b['tool_err'],
+        'agent_ok': b['agent_ok'], 'agent_err': b['agent_err'],
+        'total_ok': total_ok, 'total_err': total_err,
+        'fail_rate': round(total_err / total, 4) if total else 0.0,
+        'avg_dur': round(b['dur_sum'] / b['dur_n'], 2) if b['dur_n'] else 0.0,
+        'last_at': b['last_at'],
+    }
+
+
+def summarize_usage(log_dir, now_dt=None):
+    """解析 logs/proxy.log* 汇总今日 / 近 7 天 / 全部的按人统计与近期错误。"""
+    now_dt = now_dt or datetime.now()
+    today_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    week_start = today_start - timedelta(days=6)
+    windows = {k: {'total': _empty_bucket(), 'users': {}} for k in ('today', 'week', 'all')}
+    recent_errors = []
+    files = []
+    root = Path(log_dir)
+    if root.is_dir():
+        files = sorted(
+            [p for p in root.iterdir() if p.is_file() and (p.name == 'proxy.log' or p.name.startswith('proxy.log.'))],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:35]
+        files.reverse()  # 按时间顺序遍历，便于 last_at 与 recent_errors 保持先后
+
+    def bump(win, user, kind, ok, dur, images, ts):
+        for bucket in (win['total'], win['users'].setdefault(user, _empty_bucket())):
+            bucket[f'{kind}_{"ok" if ok else "err"}'] += 1
+            if ok and images:
+                bucket['images'] += images
+            if isinstance(dur, (int, float)) and dur >= 0:
+                bucket['dur_sum'] += float(dur)
+                bucket['dur_n'] += 1
+            if ts > bucket['last_at']:
+                bucket['last_at'] = ts
+
+    for path in files:
+        try:
+            with path.open('r', encoding='utf-8', errors='replace') as fh:
+                for raw in fh:
+                    m = _LOG_LINE.match(raw.strip())
+                    if not m:
+                        continue
+                    ts, payload = m.group(1), m.group(2)
+                    try:
+                        ev = json.loads(payload)
+                        dt = datetime.strptime(ts, '%Y-%m-%d %H:%M:%S')
+                    except ValueError:
+                        continue
+                    evt = ev.get('evt')
+                    user = ev.get('user')
+                    if not isinstance(user, str) or not user:
+                        continue
+                    kind = None
+                    ok = False
+                    images = 0
+                    if evt == 'request' and ev.get('method') == 'POST':
+                        p = ev.get('path') or ''
+                        if p in _GEN_PATHS:
+                            kind = 'gen'
+                            ok = ev.get('status') == 200 and not ev.get('aborted') and not ev.get('error')
+                            ns = ev.get('n_samples')
+                            images = ns if isinstance(ns, int) and 1 <= ns <= 16 else 1
+                        elif p in _TOOL_PATHS:
+                            kind = 'tool'
+                            ok = ev.get('status') == 200 and not ev.get('aborted') and not ev.get('error')
+                    elif evt == 'agent':
+                        kind = 'agent'
+                        ok = ev.get('status') == 'ok'
+                    else:
+                        continue
+                    dur = ev.get('dur')
+                    bump(windows['all'], user, kind, ok, dur, images, ts)
+                    if dt >= week_start:
+                        bump(windows['week'], user, kind, ok, dur, images, ts)
+                    if dt >= today_start:
+                        bump(windows['today'], user, kind, ok, dur, images, ts)
+                    if not ok:
+                        recent_errors.append({
+                            'time': ts, 'user': user, 'kind': kind,
+                            'path': ev.get('path') or (f'agent:{ev.get("model", "")}' if kind == 'agent' else ''),
+                            'status': ev.get('status'),
+                            'error': str(ev.get('error') or ('客户端中断' if ev.get('aborted') else ''))[:160],
+                        })
+                        if len(recent_errors) > 12:
+                            recent_errors.pop(0)
+        except OSError:
+            continue
+
+    out = {}
+    for k, w in windows.items():
+        users = [{'user': u, **_finalize_bucket(b)} for u, b in w['users'].items()]
+        users.sort(key=lambda x: (x['gen_ok'] + x['tool_ok'] + x['agent_ok'], x['last_at']), reverse=True)
+        out[k] = {'total': _finalize_bucket(w['total']), 'users': users}
+    return {'windows': out, 'recent_errors': list(reversed(recent_errors)), 'generated_at': now_dt.strftime('%Y-%m-%d %H:%M:%S')}
 
 
 def create_router(store, get_client, get_queue):
@@ -117,5 +237,20 @@ def create_router(store, get_client, get_queue):
     async def delete(key_id: str, request: Request):
         owner(request)
         return reply(change('delete', await body(request, []), key_id))
+
+    @router.get('/stats')
+    async def stats(request: Request):
+        owner(request)
+        return reply(await asyncio.to_thread(summarize_usage, config.LOG_DIR))
+
+    @router.post('/booru')
+    async def booru_config(request: Request):
+        owner(request)
+        values = await body(request, ['user_id', 'api_key'])
+        try:
+            summary_out = store.set_gelbooru(values.get('user_id', ''), values.get('api_key', ''))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return reply({'ok': True, 'gelbooru': summary_out})
 
     return router
