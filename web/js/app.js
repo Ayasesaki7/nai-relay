@@ -2306,11 +2306,18 @@ async function runDirector(tool, extra = {}) {
 function openMenu(anchor, items) {
   const menu = $('#menu');
   menu.replaceChildren(...items.map((it) => h('button', { type: 'button', onclick: () => { closeMenu(); it.run(); } }, it.label, it.hint ? h('small', {}, it.hint) : null)));
+  menu.style.maxHeight = '';
   menu.hidden = false;
   const r = anchor.getBoundingClientRect();
+  const bottomSafe = innerWidth <= 820 ? 68 : 12;
+  const spaceBelow = Math.max(120, innerHeight - r.bottom - bottomSafe - 8);
+  const spaceAbove = Math.max(120, r.top - 16);
+  const openAbove = menu.scrollHeight > spaceBelow && spaceAbove > spaceBelow;
+  const maxH = Math.min(420, openAbove ? spaceAbove : spaceBelow);
+  menu.style.maxHeight = `${Math.floor(maxH)}px`;
   const { offsetWidth: mw, offsetHeight: mh } = menu;
   menu.style.left = `${clamp(r.left + r.width / 2 - mw / 2, 8, innerWidth - mw - 8)}px`;
-  menu.style.top = `${r.top - mh - 8 > 8 ? r.top - mh - 8 : r.bottom + 8}px`;
+  menu.style.top = `${openAbove ? Math.max(8, r.top - mh - 8) : Math.min(innerHeight - bottomSafe - mh, r.bottom + 8)}px`;
 }
 
 function closeMenu() {
