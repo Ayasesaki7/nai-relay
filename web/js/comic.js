@@ -2104,17 +2104,28 @@ export function createComic(deps) {
   }
 
   function open() {
-    if (ui.close) return;
+    const wantPage = !!deps.hasPendingPage?.();
+    if (ui.close) {
+      const inPage = !!ui.root?.closest('.st-page');
+      const inModal = !!ui.root?.closest('.overlay');
+      const visible = ui.root?.isConnected && ((inPage && !ui.root.closest('.st-page').hidden) || inModal);
+      if (visible && wantPage === inPage) return;
+      const prevClose = ui.close;
+      ui.close = null;
+      prevClose();
+    }
     ui.left = h('aside', { class: 'cm-left' });
     ui.center = h('section', { class: 'cm-center' });
     ui.right = h('aside', { class: 'cm-right' });
     ui.root = h('div', { class: 'cm-app' }, ui.left, ui.center, ui.right);
+    let myClose = null;
     const opts = {
       title: '漫画分镜排版',
       wide: true,
       cls: 'comic-modal',
       body: ui.root,
       onClose: () => {
+        if (ui.close !== myClose) return;
         ui.resizeObs?.disconnect();
         ui.resizeObs = null;
         ui.close = null;
@@ -2122,7 +2133,8 @@ export function createComic(deps) {
         clearBmpCache();
       },
     };
-    ui.close = deps.openPage?.(opts) || deps.openModal(opts);
+    myClose = deps.openPage?.(opts) || deps.openModal(opts);
+    ui.close = myClose;
     paintAll();
   }
 

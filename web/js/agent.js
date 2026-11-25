@@ -935,8 +935,20 @@ export function createAgent(deps) {
       auto_position: s.autoPosition,
       settings: settingsOut,
       references: {
-        base_image: s.base ? '有（图生图/重绘，尺寸跟随底图，不能改）' : '无',
-        character_refs: c.charRef ? s.charRefs.length : '当前模型不支持',
+        base_image: s.base ? (s.base.mask ? '有（局部重绘，尺寸跟随底图，不能改）' : '有（图生图，尺寸跟随底图，不能改）') : '无',
+        character_refs: c.charRef
+          ? (s.base?.mask && !c.charRefInpainting
+            ? `已设置 ${s.charRefs.length} 张（当前模型在局部重绘中不支持精准参考，重绘时会自动跳过）`
+            : s.charRefs.map((r) => ({
+              name: r.name || r.fileName || undefined,
+              type: r.type || 'character&style',
+              prefer_same_outfit: c.outfitRef && (r.type === 'character' || r.type === 'character&style')
+                ? (r.preferSameOutfit ?? (r.type === 'character&style'))
+                : undefined,
+              strength: r.strength ?? 1,
+              ...(c.charRefFidelity ? { fidelity: r.fidelity ?? 0.8 } : {}),
+            })))
+          : '当前模型不支持',
         vibes: c.vibe ? s.vibes.length : '当前模型不支持',
       },
       estimated_cost: deps.costInfo(s)?.text || '未知',
@@ -1832,6 +1844,30 @@ export function createAgent(deps) {
     });
     ui.ctxWrap = h('div', { class: 'ag-ctx-wrap' }, ui.ctxBtn, ui.ctxTip, ui.ctxPop);
     ui.footHint = h('span', { class: 'ag-foot-hint faint small' });
+    ui.modelPickBtn = h('button', {
+      class: 'icon-btn ag-model-dd', type: 'button', title: '从已知模型列表选择（手机端同样可用）',
+      onclick: (e) => {
+        const c = currentConn();
+        if (!c) return;
+        const preset = ui.config?.presets?.[c.preset];
+        const known = [...new Set([...(preset?.models || []), ...(ui.models?.[c.id] || [])])];
+        const cur = currentModel(c);
+        if (!known.length) {
+          void fetchModels(e.currentTarget);
+          return;
+        }
+        const items = known.map((m) => ({
+          label: `${m === cur ? '● ' : ''}${m}`,
+          run: () => {
+            ui.modelIn.value = m;
+            setSettings({ models: { ...settings().models, [c.id]: m && m !== c.model ? m : undefined } });
+            paintBar();
+          },
+        }));
+        items.push({ label: '↻ 从服务商刷新模型列表…', run: () => void fetchModels(e.currentTarget) });
+        deps.openMenu(e.currentTarget, items);
+      },
+    }, icon('down', 13));
     const root = h('aside', { class: 'agent-panel', hidden: true, 'aria-label': '生图助手' },
       h('div', { class: 'ag-head' },
         icon('sparkles', 16), ui.title, ui.status,
@@ -1840,8 +1876,12 @@ export function createAgent(deps) {
           h('button', { class: 'icon-btn', type: 'button', title: '新对话', onclick: () => !ui.run && newChat() }, icon('plus')),
           h('button', { class: 'icon-btn', type: 'button', title: '助手设置', onclick: () => openSettings() }, icon('sliders')),
           h('button', { class: 'icon-btn', type: 'button', title: '关闭', onclick: () => close() }, icon('x')))),
-      h('div', { class: 'ag-bar' }, ui.connSel, ui.modelIn, ui.modelList, ui.effortSel,
-        h('button', { class: 'icon-btn', type: 'button', title: '获取模型列表', onclick: () => fetchModels() }, icon('reuse', 14))),
+      h('div', { class: 'ag-bar' },
+        ui.connSel,
+        h('div', { class: 'ag-model-box' }, ui.modelIn, ui.modelPickBtn),
+        ui.modelList,
+        ui.effortSel,
+        h('button', { class: 'icon-btn ag-fetch-btn', type: 'button', title: '获取并选择模型列表', onclick: (e) => fetchModels(e.currentTarget) }, icon('reuse', 14))),
       ui.list,
       ui.undoBar,
       h('div', { class: 'ag-compose' },
@@ -1921,6 +1961,7 @@ export function createAgent(deps) {
       : [h('option', { value: '' }, ui.configErr ? `载入失败：${ui.configErr}` : ui.config ? '还没有连接，点右上角设置添加' : '载入中…')]));
     ui.connSel.disabled = !list.length;
     ui.modelIn.disabled = !c;
+    if (ui.modelPickBtn) ui.modelPickBtn.disabled = !c;
     ui.modelIn.value = currentModel(c);
     const preset = c && ui.config?.presets?.[c.preset];
     const known = new Set([...(preset?.models || []), ...(ui.models?.[c?.id] || [])]);
@@ -1934,14 +1975,27 @@ export function createAgent(deps) {
     paintCtx();
   }
 
-  async function fetchModels() {
+  async function fetchModels(anchor = null) {
     const c = currentConn();
     if (!c) return;
     try {
       const r = await api.agentModels(c.id);
-      ui.models = { ...ui.models, [c.id]: r.items || [] };
+      const list = r.items || [];
+      ui.models = { ...ui.models, [c.id]: list };
       paintBar();
-      toast(`找到 ${(r.items || []).length} 个模型，点模型框选择`, 'ok');
+      if (anchor && list.length) {
+        const cur = currentModel(c);
+        deps.openMenu(anchor, list.map((m) => ({
+          label: `${m === cur ? '● ' : ''}${m}`,
+          run: () => {
+            ui.modelIn.value = m;
+            setSettings({ models: { ...settings().models, [c.id]: m && m !== c.model ? m : undefined } });
+            paintBar();
+          },
+        })));
+      } else {
+        toast(`找到 ${list.length} 个模型，点模型框右侧箭头选择`, 'ok');
+      }
     } catch (e) {
       toast(e.message, 'error', 6000);
     }

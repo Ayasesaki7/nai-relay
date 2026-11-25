@@ -442,7 +442,8 @@ class Upstream:
         headers['Accept'] = 'text/event-stream'
         client = self.get_client()
         try:
-            req = client.build_request('POST', url, json=body, headers={**headers, 'User-Agent': 'nai-relay/1.0'})
+            req = client.build_request('POST', url, json=body, headers={**headers, 'User-Agent': 'nai-relay/1.0'},
+                                       timeout=httpx.Timeout(600.0, connect=20.0))
             resp = await client.send(req, stream=True)
         except httpx.HTTPError as e:
             raise Bad(502, f'连不上大模型服务：{type(e).__name__}')
@@ -717,10 +718,37 @@ async def sse_lines(resp):
 
 
 class OpenAIStream:
+    _SUSPECT_PREFIX_RE = re.compile(
+        r'^\s*(?:Pass\b|"\s*\}|(?:(?:\{\s*)?"plan"\s*:\s*")?(?:sequential|batch)\b)',
+        re.S,
+    )
+
     async def events(self, resp):
         calls = {}
         finish = None
         usage = None
+        head_buf = ''
+        head_done = False
+
+        def flush_head(final=False):
+            nonlocal head_buf, head_done
+            if head_done or not head_buf:
+                return [], []
+            if not final:
+                # 仅当开头疑似 Pass 或泄露的 generate_image JSON 时继续缓冲到闭合或超长
+                if self._SUSPECT_PREFIX_RE.match(head_buf):
+                    cleaned, rec = unlock.clean_oai_stream_text(head_buf)
+                    if rec:
+                        head_done = True
+                        head_buf = ''
+                        return ([cleaned] if cleaned else []), rec
+                    if len(head_buf) < 4000 and ('\n' not in head_buf or 'reason' in head_buf or head_buf.strip() == 'Pass'):
+                        return [], []
+            head_done = True
+            cleaned, rec = unlock.clean_oai_stream_text(head_buf)
+            head_buf = ''
+            return ([cleaned] if cleaned else []), rec
+
         async for data in sse_lines(resp):
             if data == '[DONE]':
                 break
@@ -738,7 +766,17 @@ class OpenAIStream:
                 if isinstance(think, str) and think:
                     yield {'t': 'think', 'd': think}
                 if isinstance(delta.get('content'), str) and delta['content']:
-                    yield {'t': 'text', 'd': delta['content']}
+                    piece = delta['content']
+                    if not head_done:
+                        head_buf += piece
+                        texts, recs = flush_head(final=False)
+                        for r in recs:
+                            slot_idx = max(calls.keys(), default=-1) + 1
+                            calls[slot_idx] = {'id': f'call_{secrets.token_hex(4)}', 'name': r['name'], 'args': json.dumps(r['args'], ensure_ascii=False)}
+                        for t in texts:
+                            yield {'t': 'text', 'd': t}
+                    else:
+                        yield {'t': 'text', 'd': piece}
                 for k, tc in enumerate(delta.get('tool_calls') or []):
                     slot = calls.setdefault(tc.get('index', k), {'id': '', 'name': '', 'args': ''})
                     slot['id'] = tc.get('id') or slot['id']
@@ -746,6 +784,13 @@ class OpenAIStream:
                     slot['name'] += fn.get('name') or ''
                     slot['args'] += fn.get('arguments') or ''
                 finish = ch.get('finish_reason') or finish
+        if not head_done and head_buf:
+            texts, recs = flush_head(final=True)
+            for r in recs:
+                slot_idx = max(calls.keys(), default=-1) + 1
+                calls[slot_idx] = {'id': f'call_{secrets.token_hex(4)}', 'name': r['name'], 'args': json.dumps(r['args'], ensure_ascii=False)}
+            for t in texts:
+                yield {'t': 'text', 'd': t}
         for idx in sorted(calls):
             x = calls[idx]
             try:
@@ -1046,12 +1091,16 @@ def create_agent_router(store, agents: AgentStore, upstream: Upstream, userdata=
             streams[stream_key] = entry
 
         async def gen():
+            # 立即吐出首条 SSE 注释以刷新 HTTP 响应头，避免 Cloudflare / Nginx / 手机浏览器在模型长思考阶段（10~120s）掐断连接
+            yield ': connected\n\n'
             it = parser.events(resp).__aiter__()
             cancel_task = asyncio.create_task(cancel_ev.wait())
+            next_task = None
             try:
                 while True:
-                    next_task = asyncio.create_task(it.__anext__())
-                    done_set, _ = await asyncio.wait({next_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED)
+                    if next_task is None:
+                        next_task = asyncio.create_task(it.__anext__())
+                    done_set, _ = await asyncio.wait({next_task, cancel_task}, timeout=4.0, return_when=asyncio.FIRST_COMPLETED)
                     if cancel_task in done_set:
                         next_task.cancel()
                         try:
@@ -1060,8 +1109,21 @@ def create_agent_router(store, agents: AgentStore, upstream: Upstream, userdata=
                             pass
                         state['status'] = 'superseded'
                         break
+                    if not done_set:
+                        if await request.is_disconnected():
+                            next_task.cancel()
+                            try:
+                                await next_task
+                            except BaseException:
+                                pass
+                            state['status'] = 'aborted'
+                            break
+                        yield ': ping\n\n'
+                        continue
+                    cur_task = next_task
+                    next_task = None
                     try:
-                        ev = next_task.result()
+                        ev = cur_task.result()
                     except StopAsyncIteration:
                         break
                     if ev['t'] == 'done':

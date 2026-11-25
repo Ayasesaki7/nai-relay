@@ -374,18 +374,33 @@ export function createLibrary(deps) {
     if (tab) ui.tab = tab;
     if (lib.state === 'error' || lib.state === 'idle') lib.load();
     if (snaps.state === 'error' || snaps.state === 'idle') snaps.load();
-    if (ui.close) return paint();
+    const wantPage = !!deps.hasPendingPage?.();
+    if (ui.close) {
+      const inPage = !!pane.closest('.st-page');
+      const inModal = !!pane.closest('.overlay');
+      const visible = pane.isConnected && ((inPage && !pane.closest('.st-page').hidden) || inModal);
+      if (visible && wantPage === inPage) {
+        paint();
+        return;
+      }
+      // 之前的载体已经被隐藏（如在未激活的 .st-page 里）或切换了载体模式（弹窗 ↔ 独立页面）：先干净关掉旧载体再重建
+      const prevClose = ui.close;
+      ui.close = null;
+      prevClose();
+    }
     ui.target = null;
     ui.sel = null;
     ui.edit = null;
+    let myClose = null;
     const opts = {
       title: '个人词库',
       wide: true,
       cls: 'lib-modal',
       body: h('div', { class: 'lib' }, h('div', { class: 'lib-top' }, tabsEl, statusEl), pane, fileIn),
-      onClose: () => { ui.close = null; lib.flushNow(); snaps.flushNow(); },
+      onClose: () => { if (ui.close === myClose) ui.close = null; lib.flushNow(); snaps.flushNow(); },
     };
-    ui.close = deps.openPage?.(opts) || deps.openModal(opts);
+    myClose = deps.openPage?.(opts) || deps.openModal(opts);
+    ui.close = myClose;
     paint();
   }
 

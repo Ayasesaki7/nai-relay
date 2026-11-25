@@ -12,7 +12,7 @@ import { createShell, UI_MODE, switchUi } from './shell.js';
 import { openShareModal } from './share.js';
 import { parseNaiStream } from './stream.js';
 import {
-  $, h, icon, blobToB64, bytesToB64, hashString, padForReference, fitDims, resizeToPng, makeThumb,
+  $, h, icon, blobToB64, bytesToB64, hashString, padForReference, bucketForReference, fitDims, resizeToPng, makeThumb,
   quantizeMask, unzip, isImageBytes, readPngText, readStealthMeta, zipFiles, store, safeStorage, uid, randomSeed, clamp,
   debounce,
 } from './util.js';
@@ -119,6 +119,7 @@ const library = createLibrary({
   editPrompt: (ta, v) => editPrompt(ta, v),
   cnOf: (t) => tagPanel.cnOf(t),
   openPage: (o) => shell?.openPage(o),
+  hasPendingPage: () => shell?.hasPendingPage(),
   getPromptState: () => structuredClone(pick(S, SNAPSHOT_KEYS)),
   applyPromptState: (d) => applyPromptState(d),
 });
@@ -131,6 +132,7 @@ const gallery = createGallery({
   openMenu: (...a) => openMenu(...a),
   makeThumb: (b) => makeThumb(b),
   openPage: (o) => shell?.openPage(o),
+  hasPendingPage: () => shell?.hasPendingPage(),
   showRecords: (recs) => showView(recs, 0),
   restoreParams: (rec) => importDialog(rec.blob, null, { params: rec.params, rec }),
   downloadMany: (recs) => downloadMany(recs),
@@ -163,6 +165,7 @@ const assets = createAssets({
   makeThumb: (b) => makeThumb(b),
   saveBlob: (b, n) => saveBlob(b, n),
   openPage: (o) => shell?.openPage(o),
+  hasPendingPage: () => shell?.hasPendingPage(),
   inUse: (x) => (x.kind === 'vibe' ? S.vibes : S.charRefs).some((r) => r.asset === x.id),
   use: (items) => useAssets(items),
   unuse: (x) => unuseAsset(x),
@@ -178,6 +181,7 @@ const booru = createBooru({
   initialTarget: () => lastTagTarget,
   editPrompt: (ta, v) => editPrompt(ta, v),
   openPage: (o) => shell?.openPage(o),
+  hasPendingPage: () => shell?.hasPendingPage(),
   importBlob: (blob) => handleImported(blob),
 });
 const comic = createComic({
@@ -187,6 +191,7 @@ const comic = createComic({
   confirmDialog: (...a) => confirmDialog(...a),
   saveBlob: (b, n) => saveBlob(b, n),
   openPage: (o) => shell?.openPage(o),
+  hasPendingPage: () => shell?.hasPendingPage(),
   openNav: () => (shell ? shell.nav('comic') : comic.open()),
   getHistory: () => app.history,
   thumbUrl: (rec) => thumbUrl(rec),
@@ -320,13 +325,24 @@ function setTagMode(on) {
 
 // ---------- 通用 UI ----------
 
-function toast(msg, type = 'info', ms = 3600) {
-  const el = h('div', { class: `toast ${type}` }, msg);
-  $('#toasts').append(el);
-  setTimeout(() => {
+function toast(msg, type = 'info', ms = 3600, action = null) {
+  const el = h('div', { class: `toast ${type}` }, h('span', {}, msg));
+  let done = false;
+  const dismiss = () => {
+    if (done) return;
+    done = true;
     el.classList.add('out');
     setTimeout(() => el.remove(), 260);
-  }, ms);
+  };
+  if (action) {
+    el.append(h('button', {
+      type: 'button',
+      class: 'toast-act',
+      onclick: () => { dismiss(); action.run(); },
+    }, action.label));
+  }
+  $('#toasts').append(el);
+  setTimeout(dismiss, ms);
 }
 
 function openModal({ title, body, foot, wide = false, cls = '', onClose }) {
@@ -720,8 +736,8 @@ function renderModels() {
     onclick: () => m.id !== S.modelId && switchModel(m.id),
   }, h('b', {}, m.label), h('small', {}, m.sub))));
   $('#model-hint').textContent = model().v5
-    ? 'V5：透明背景、引号内文字自动生成、最多 32 个角色；暂不支持角色参考和氛围迁移。'
-    : 'V4.5：支持角色参考、氛围迁移、Variety+；Opus 会员 1MP 以内单张免费。';
+    ? 'V5：支持精准参考（角色 / 风格 / 服装，可多张混搭）、透明背景、引号内文字自动生成、最多 32 个角色；暂不支持氛围迁移与带精准参考的局部重绘。'
+    : 'V4.5：支持精准参考（角色 / 风格）、氛围迁移、Variety+；Opus 会员 1MP 以内单张免费。';
 }
 
 function switchModel(id) {
@@ -889,47 +905,108 @@ function refsChanged() {
 
 function renderCharRefs() {
   const c = caps();
+  const isV5 = model().v5;
   const items = [assetBar('ref')];
-  if (!c.charRef) items.push(h('div', { class: 'notice' }, '当前模型不支持角色参考，切换到 V4.5 后生效。'));
-  for (const r of S.charRefs) items.push(charRefCard(r));
-  if (!S.charRefs.length) {
-    items.push(dropzone('上传角色参考图', '保持角色外观或画风 · 每张图额外 5 Anlas', addCharRef));
-  } else {
-    items.push(h('div', { class: 'hint' }, '强度越高越像参考图；保真度越高细节越贴近。每生成一张额外消耗 5 Anlas（Opus 也收费）。'));
+  if (!c.charRef) items.push(h('div', { class: 'notice' }, '当前模型不支持精准参考。'));
+  if (S.base?.mask && !c.charRefInpainting && S.charRefs.length) {
+    items.push(h('div', { class: 'notice' }, '当前模型暂不支持在局部重绘（Inpainting）中使用精准参考，重绘时会自动跳过精准参考图。'));
+  }
+  if (!c.outfitRef && S.charRefs.some((r) => r.type === 'costume')) {
+    items.push(h('div', { class: 'notice' }, '当前模型不支持「服装（Outfit）」参考，生成时会自动跳过服装参考图（切换到 V5 后生效）。'));
+  }
+  for (const r of S.charRefs) items.push(charRefCard(r, c));
+  items.push(dropzone(
+    S.charRefs.length ? '继续添加参考图' : '上传精准参考图',
+    isV5 ? 'V5 支持角色 / 风格 / 服装多图混搭 · 每张参考图每次额外 5 Anlas' : '保持角色外观或画风 · 可多张混搭 · 每张参考图每次额外 5 Anlas',
+    addCharRef,
+    true,
+  ));
+  if (S.charRefs.length) {
+    items.push(h('div', { class: 'hint' }, isV5
+      ? 'V5 精准参考：强度范围 0 ~ 5.0（风格参考不够明显时可拉高到 1.0 以上）；「角色」和「角色+风格」可勾选「尽量保持同款服装」。每张参考图每次生成额外消耗 5 Anlas。'
+      : '强度越高越像参考图；保真度越高细节越贴近。每张参考图每次生成额外消耗 5 Anlas（Opus 也收费）。'));
   }
   if (S.charRefs.length && S.vibes.length && c.charRef) {
-    items.push(h('div', { class: 'notice' }, '同时设置了氛围迁移：两者不能同时使用，生成时只用角色参考。'));
+    items.push(h('div', { class: 'notice' }, '同时设置了氛围迁移：两者不能同时使用，生成时优先使用精准参考。'));
   }
   $('#pane-charRef').replaceChildren(...items);
 }
 
 async function addCharRef(files) {
-  if (!files[0]) return;
-  try {
-    const b64 = await padForReference(files[0]);
-    for (const r of S.charRefs) if (r.url) URL.revokeObjectURL(r.url);
-    S.charRefs = [{ id: uid(), b64, hash: rememberRef(b64), url: URL.createObjectURL(files[0]), type: 'character&style', strength: 1, fidelity: 0.8, fileName: baseName(files[0]) }];
-  } catch (e) {
-    toast(`图片读取失败：${e.message}`, 'error');
+  if (!files?.length) return;
+  for (const f of files) {
+    try {
+      const [b64, b64V5, thumbInfo] = await Promise.all([
+        padForReference(f),
+        bucketForReference(f),
+        makeThumb(f, 240).catch(() => null),
+      ]);
+      const thumbB64 = thumbInfo?.thumb ? await blobToB64(thumbInfo.thumb) : b64;
+      const thumbMime = thumbInfo?.thumb?.type || 'image/png';
+      S.charRefs.push({
+        id: uid(),
+        b64,
+        b64V5,
+        hash: rememberRef(b64),
+        url: `data:${thumbMime};base64,${thumbB64}`,
+        type: 'character',
+        preferSameOutfit: false,
+        strength: 1,
+        fidelity: 0.8,
+        fileName: baseName(f),
+      });
+    } catch (e) {
+      toast(`图片读取失败：${e.message}`, 'error');
+    }
   }
   refsChanged();
 }
 
-function charRefCard(r) {
-  return h('div', { class: 'ref-card' },
-    h('img', { class: 'ref-thumb', src: r.url, alt: '' }),
+function charRefCard(r, c = caps()) {
+  const maxStr = c.charRefStrengthMax || 1;
+  const stepStr = c.outfitRef ? 0.05 : 0.01;
+  if (!c.charRefFidelity && r.strength > maxStr) r.strength = maxStr;
+  const showOutfitToggle = c.outfitRef && (r.type === 'character' || r.type === 'character&style');
+  const preferOutfit = r.preferSameOutfit ?? (r.type === 'character&style');
+  const unsupportedOutfit = !c.outfitRef && r.type === 'costume';
+  const thumbSrc = r.url && !r.url.startsWith('blob:') ? r.url : (r.b64 ? `data:image/png;base64,${r.b64}` : (r.url || ''));
+  return h('div', { class: `ref-card${unsupportedOutfit ? ' na' : ''}` },
+    h('img', { class: 'ref-thumb', src: thumbSrc, alt: '' }),
     h('div', { class: 'ref-body' },
       r.name ? h('div', { class: 'ref-name' }, r.name) : null,
       h('div', { class: 'ref-top' },
-        seg(N.REF_TYPES, r.type, (v) => { r.type = v; }),
+        seg(N.refTypesFor(c).some(([k]) => k === r.type) ? N.refTypesFor(c) : N.REF_TYPES, r.type, (v) => {
+          r.type = v;
+          if (r.preferSameOutfit === undefined) r.preferSameOutfit = v === 'character&style';
+          renderCharRefs();
+          updateCost();
+        }),
         saveAssetBtn(r, 'ref'),
         removeBtn(() => {
-          URL.revokeObjectURL(r.url);
+          if (r.url?.startsWith('blob:')) URL.revokeObjectURL(r.url);
           S.charRefs = S.charRefs.filter((x) => x !== r);
           refsChanged();
         })),
-      field('强度', slider({ min: 0, max: 1, step: 0.01, get: () => r.strength, set: (v) => { r.strength = v; } })),
-      field('保真度', slider({ min: 0, max: 1, step: 0.01, get: () => r.fidelity, set: (v) => { r.fidelity = v; } }))));
+      showOutfitToggle
+        ? h('label', { class: 'mini-switch ref-outfit-toggle', title: '开启后，生成结果会更严格地跟随参考图里角色的服装（Prefer same outfit）' },
+          h('input', {
+            type: 'checkbox',
+            checked: !!preferOutfit,
+            onchange: (e) => { r.preferSameOutfit = e.target.checked; },
+          }),
+          h('i'),
+          h('span', {}, '尽量保持同款服装'))
+        : null,
+      field('强度', slider({
+        min: 0,
+        max: maxStr,
+        step: stepStr,
+        get: () => Math.min(maxStr, r.strength ?? 1),
+        set: (v) => { r.strength = v; },
+      })),
+      c.charRefFidelity
+        ? field('保真度', slider({ min: 0, max: 1, step: 0.01, get: () => r.fidelity ?? 0.8, set: (v) => { r.fidelity = v; } }))
+        : null));
 }
 
 const vibeKey = (v, modelId = model().id) => `${(v.hash ||= hashString(v.b64))}:${v.info.toFixed(2)}:${modelId}`;
@@ -990,7 +1067,18 @@ function renderVibes() {
 async function addVibes(files) {
   for (const f of files.slice(0, MAX_VIBES - S.vibes.length)) {
     try {
-      S.vibes.push({ id: uid(), b64: await padForReference(f), url: URL.createObjectURL(f), strength: 0.6, info: 1, cached: null, fileName: baseName(f) });
+      const [b64, thumbInfo] = await Promise.all([padForReference(f), makeThumb(f, 240).catch(() => null)]);
+      const thumbB64 = thumbInfo?.thumb ? await blobToB64(thumbInfo.thumb) : b64;
+      const thumbMime = thumbInfo?.thumb?.type || 'image/png';
+      S.vibes.push({
+        id: uid(),
+        b64,
+        url: `data:${thumbMime};base64,${thumbB64}`,
+        strength: 0.6,
+        info: 1,
+        cached: null,
+        fileName: baseName(f),
+      });
     } catch (e) {
       toast(`图片读取失败：${e.message}`, 'error');
     }
@@ -1002,15 +1090,16 @@ async function addVibes(files) {
 function vibeCard(v) {
   v.statusEl = h('span', { class: 'ref-status' });
   paintVibeStatus(v);
+  const thumbSrc = v.url && !v.url.startsWith('blob:') ? v.url : (v.b64 ? `data:image/png;base64,${v.b64}` : (v.url || ''));
   return h('div', { class: 'ref-card' },
-    v.url ? h('img', { class: 'ref-thumb', src: v.url, alt: '' }) : h('div', { class: 'ref-thumb empty' }, icon('sparkles', 22)),
+    thumbSrc ? h('img', { class: 'ref-thumb', src: thumbSrc, alt: '' }) : h('div', { class: 'ref-thumb empty' }, icon('sparkles', 22)),
     h('div', { class: 'ref-body' },
       v.name ? h('div', { class: 'ref-name' }, v.name) : null,
       h('div', { class: 'ref-top' },
         v.statusEl,
         saveAssetBtn(v, 'vibe'),
         removeBtn(() => {
-          URL.revokeObjectURL(v.url);
+          if (v.url?.startsWith('blob:')) URL.revokeObjectURL(v.url);
           S.vibes = S.vibes.filter((x) => x !== v);
           refsChanged();
         })),
@@ -1045,7 +1134,9 @@ function saveAssetBtn(r, kind) {
 }
 
 const baseName = (f) => (f?.name || '').replace(/\.[^.]+$/, '').slice(0, 60);
-const refParams = (r, kind) => (kind === 'vibe' ? { strength: r.strength, info: r.info } : { type: r.type, strength: r.strength, fidelity: r.fidelity });
+const refParams = (r, kind) => (kind === 'vibe'
+  ? { strength: r.strength, info: r.info }
+  : { type: r.type, preferSameOutfit: r.preferSameOutfit ?? (r.type === 'character&style'), strength: r.strength, fidelity: r.fidelity ?? 0.8 });
 
 async function saveRefToAssets(r, kind, btn) {
   btn.disabled = true;
@@ -1055,7 +1146,8 @@ async function saveRefToAssets(r, kind, btn) {
       toast('已把当前设置存为这个素材的默认值', 'ok');
       return;
     }
-    const blob = await (await fetch(r.url)).blob();
+    const srcUrl = r.b64 ? `data:image/png;base64,${r.b64}` : r.url;
+    const blob = await (await fetch(srcUrl)).blob();
     const encodings = [];
     if (kind === 'vibe') {
       for (const m of N.MODELS.filter((x) => N.capsOf(x).vibe)) {
@@ -1078,8 +1170,15 @@ async function saveRefToAssets(r, kind, btn) {
 async function vibeFromAsset(x) {
   const blob = x.size ? await api.assetFile(x.id) : null;
   const thumb = !blob && x.tsize ? await api.assetFile(x.id, true).catch(() => null) : null;
+  const b64 = blob ? await padForReference(blob) : null;
+  let url = '';
+  if (blob || thumb) {
+    const tBlob = thumb || (await makeThumb(blob, 240).catch(() => null))?.thumb || blob;
+    const tB64 = await blobToB64(tBlob);
+    url = `data:${tBlob.type || 'image/png'};base64,${tB64}`;
+  }
   const v = {
-    id: uid(), b64: blob ? await padForReference(blob) : null, url: blob || thumb ? URL.createObjectURL(blob || thumb) : '',
+    id: uid(), b64, url,
     strength: x.params.strength, info: x.params.info, cached: null, asset: x.id, name: x.name, encOnly: !blob,
   };
   if (!blob) {
@@ -1095,15 +1194,34 @@ async function useAssets(items) {
   const refs = items.filter((x) => x.kind === 'ref');
   const vibes = items.filter((x) => x.kind === 'vibe');
   try {
-    if (refs.length) {
-      const x = refs[refs.length - 1];
+    let addedRefs = 0;
+    for (const x of refs) {
+      if (S.charRefs.some((r) => r.asset === x.id)) continue;
       const blob = await api.assetFile(x.id);
-      for (const r of S.charRefs) URL.revokeObjectURL(r.url);
-      const b64 = await padForReference(blob);
-      S.charRefs = [{ id: uid(), b64, hash: rememberRef(b64), url: URL.createObjectURL(blob), ...x.params, asset: x.id, name: x.name }];
-      S.refTab = 'charRef';
-      if (refs.length > 1) toast('角色参考同时只能用一张，用了最后选的那张', 'info');
+      const [b64, b64V5, thumbInfo] = await Promise.all([
+        padForReference(blob),
+        bucketForReference(blob),
+        makeThumb(blob, 240).catch(() => null),
+      ]);
+      const thumbB64 = thumbInfo?.thumb ? await blobToB64(thumbInfo.thumb) : b64;
+      const thumbMime = thumbInfo?.thumb?.type || 'image/png';
+      S.charRefs.push({
+        id: uid(),
+        b64,
+        b64V5,
+        hash: rememberRef(b64),
+        url: `data:${thumbMime};base64,${thumbB64}`,
+        type: 'character',
+        preferSameOutfit: false,
+        strength: 1,
+        fidelity: 0.8,
+        ...x.params,
+        asset: x.id,
+        name: x.name,
+      });
+      addedRefs++;
     }
+    if (addedRefs) S.refTab = 'charRef';
     let added = 0;
     for (const x of vibes) {
       if (S.vibes.some((v) => v.asset === x.id)) continue;
@@ -1117,8 +1235,8 @@ async function useAssets(items) {
     if (added) {
       if (!refs.length) S.refTab = 'vibe';
       toast(`已加入氛围参考（共 ${S.vibes.length} 张）`, 'ok', 1600);
-    } else if (refs.length) {
-      toast('已设为角色参考', 'ok', 1600);
+    } else if (addedRefs) {
+      toast(`已加入精准参考（共 ${S.charRefs.length} 张）`, 'ok', 1600);
     }
   } catch (e) {
     toast(`素材读取失败：${e.message}`, 'error');
@@ -1131,7 +1249,7 @@ async function useAssets(items) {
 
 function unuseAsset(x) {
   const list = x.kind === 'vibe' ? S.vibes : S.charRefs;
-  for (const r of list.filter((r) => r.asset === x.id)) if (r.url) URL.revokeObjectURL(r.url);
+  for (const r of list.filter((r) => r.asset === x.id)) if (r.url?.startsWith('blob:')) URL.revokeObjectURL(r.url);
   if (x.kind === 'vibe') S.vibes = S.vibes.filter((r) => r.asset !== x.id);
   else S.charRefs = S.charRefs.filter((r) => r.asset !== x.id);
   refsChanged();
@@ -1191,6 +1309,7 @@ function renderBase() {
 
 function baseChanged() {
   renderBase();
+  renderCharRefs();
   renderSizes();
   updateBadges();
   updateCost();
@@ -1485,16 +1604,25 @@ function rememberRef(b64, key) {
 
 /** 记录本次生成实际用到的角色参考 / 氛围参考（只存轻量元数据，原图按 hash 去重放 refs 表，不写进 params） */
 function snapshotRefs(src) {
-  const c = N.capsOf(N.modelById(src.modelId));
-  const charRefs = c.charRef
-    ? (src.charRefs || []).map((x) => {
-        const hash = rememberRef(x.b64, x.hash);
-        const item = { hash, type: x.type || 'character&style', strength: x.strength ?? 1, fidelity: x.fidelity ?? 0.8 };
-        if (x.asset) item.asset = x.asset;
-        if (x.name) item.name = x.name;
-        return item;
-      })
-    : [];
+  const m = N.modelById(src.modelId);
+  const action = N.actionOf(src);
+  const bodyModel = action === 'infill' && m.v5 && m.curated ? N.modelById('nai-diffusion-4-5-curated') : m;
+  const c = N.capsOf(bodyModel);
+  const activeRefs = N.activeCharRefs(src.charRefs, c, action);
+  const charRefs = activeRefs.map((x) => {
+    const imgB64 = bodyModel.v5 && x.b64V5 ? x.b64V5 : x.b64;
+    const hash = rememberRef(imgB64, bodyModel.v5 && x.b64V5 ? undefined : x.hash);
+    const item = {
+      hash,
+      type: x.type || 'character&style',
+      preferSameOutfit: x.preferSameOutfit ?? (x.type === 'character&style'),
+      strength: x.strength ?? 1,
+      fidelity: x.fidelity ?? 0.8,
+    };
+    if (x.asset) item.asset = x.asset;
+    if (x.name) item.name = x.name;
+    return item;
+  });
   const vibes = c.vibe && !charRefs.length
     ? (src.vibes || []).map((v) => {
         const hash = v.b64 ? rememberRef(v.b64, v.hash) : (v.hash || '');
@@ -1526,7 +1654,7 @@ async function loadRefB64(ref) {
   if (ref.asset) {
     const blob = await api.assetFile(ref.asset, false).catch(() => null);
     if (blob) {
-      const b64 = await padForReference(blob);
+      const b64 = model().v5 ? await bucketForReference(blob) : await padForReference(blob);
       rememberRef(b64, ref.hash);
       return b64;
     }
@@ -1737,8 +1865,10 @@ function applyParams(patch) {
 function costInfo(src = S) {
   if (!app.sub) return null;
   const est = N.estimateCost(src, app.sub);
+  if (est.invalid) return { ...est, text: '超出上限', anlas: null };
   const c = N.capsOf(N.modelById(src.modelId));
-  const usingVibes = c.vibe && src.vibes.length && !(c.charRef && src.charRefs.length);
+  const action = N.actionOf(src);
+  const usingVibes = c.vibe && action !== 'infill' && src.vibes.length && !N.activeCharRefs(src.charRefs, c, action).length;
   const extra = est.extra + (usingVibes ? src.vibes.filter((v) => v.cached === false).length * 2 : 0);
   let text;
   if (est.kind === 'free') text = extra ? `免费 + ${extra}` : '免费';
@@ -1849,7 +1979,7 @@ const costText = (c) => (c == null ? '不支持' : c === 0 ? '免费' : `${c} An
 // 2026-11 起放大接口在 image 域名，只收 image / model / declared_blur_sigma，倍数由 NAI 决定；
 // 能放大的范围就是计价表覆盖的像素数（同 rhnu/nib 用的 novelai-bridge）
 const UPSCALE_MODEL = 'nai-diffusion-5-curated';
-const canUpscale = (r) => N.upscaleCost(r.width, r.height) != null;
+const canUpscale = (r) => N.upscaleCost(r.width, r.height, app.sub) != null;
 
 function varyRefLabel(picked) {
   if (!VARY.keepRefs) return '不带参考';
@@ -1863,7 +1993,7 @@ function toolCosts(r) {
   const varySrc = r.params ? varyState(r, fitBase(r)) : null;
   const varyPicked = r.params && VARY.keepRefs ? N.pickVaryRefs(r, S, varySrc.modelId) : null;
   return {
-    upscale: canUpscale(r) ? N.upscaleCost(r.width, r.height) : null,
+    upscale: canUpscale(r) ? N.upscaleCost(r.width, r.height, app.sub) : null,
     director: Object.fromEntries(N.DIRECTOR_TOOLS.map((t) => [t.id, N.directorCost(t.id, r.width, r.height, app.sub)])),
     vary: varySrc ? costInfo(varySrc) : null,
     varyRef: varyPicked ? varyRefLabel(varyPicked) : (r.params && !VARY.keepRefs ? '不带参考' : ''),
@@ -2535,7 +2665,23 @@ async function forgetRecords(recs) {
   renderHistory();
 }
 
-const deleteRecord = (rec) => forgetRecords([rec]);
+const deleteRecord = async (rec) => {
+  const idx = app.history.indexOf(rec);
+  const wasView = cur()?.id === rec.id;
+  await forgetRecords([rec]);
+  toast('已删除 1 张历史图片', 'info', 6000, {
+    label: '撤销',
+    run: async () => {
+      if (app.history.some((x) => x.id === rec.id)) return;
+      await store.putImage(rec).catch(() => {});
+      const at = idx >= 0 ? Math.min(idx, app.history.length) : 0;
+      app.history.splice(at, 0, rec);
+      renderHistory();
+      if (wasView || !app.view) showView([rec]);
+      toast('已恢复图片', 'ok', 2000);
+    },
+  });
+};
 
 async function deleteRecords(recs) {
   if (!recs.length || !(await confirmDialog(`删除选中的 ${recs.length} 张图片？只影响本浏览器。`, '删除'))) return;
@@ -2785,8 +2931,10 @@ function resetUserView() {
 async function enter() {
   const me = await api.me();
   safeStorage(KEY_STORAGE, app.key);
-  resetUserView();
-  app.user = { id: me.id || me.user, name: me.user, admin: !!me.is_admin };
+  const nextId = me.id || me.user;
+  const switchedUser = !!(app.user && app.user.id !== nextId);
+  if (switchedUser) resetUserView();
+  app.user = { id: nextId, name: me.user, admin: !!me.is_admin };
   loadUserState();
   library.load();
   gallery.load();

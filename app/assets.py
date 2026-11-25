@@ -30,7 +30,7 @@ MAX_ENCODING = 8 << 20
 MAX_ENCODINGS = 16  # 每个素材最多存几份编码（不同模型 / 信息量）
 MAX_ITEMS = 5000
 KINDS = ('vibe', 'ref')
-REF_TYPES = ('character', 'style', 'character&style')
+REF_TYPES = ('character', 'style', 'character&style', 'costume')
 MODEL_RE = re.compile(r'nai-diffusion-[a-z0-9-]{1,40}')
 
 
@@ -38,8 +38,8 @@ def _error(status, message):
     return JSONResponse({'statusCode': status, 'message': message}, status_code=status)
 
 
-def _unit(v, lo=0.0, default=None):
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= 1:
+def _unit(v, lo=0.0, default=None, hi=1.0):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
         return default
     return round(float(v), 2)
 
@@ -48,11 +48,15 @@ def clean_params(kind, p):
     p = p if isinstance(p, dict) else {}
     if kind == 'vibe':
         return {'strength': _unit(p.get('strength'), 0, 0.6), 'info': _unit(p.get('info'), 0.01, 1.0)}
-    return {
-        'type': p.get('type') if p.get('type') in REF_TYPES else 'character&style',
-        'strength': _unit(p.get('strength'), 0, 1.0),
+    rtype = p.get('type') if p.get('type') in REF_TYPES else 'character'
+    out = {
+        'type': rtype,
+        'strength': _unit(p.get('strength'), 0, 1.0, hi=5.0),
         'fidelity': _unit(p.get('fidelity'), 0, 0.8),
     }
+    if isinstance(p.get('preferSameOutfit'), bool):
+        out['preferSameOutfit'] = p['preferSameOutfit']
+    return out
 
 
 def enc_key(model, info):

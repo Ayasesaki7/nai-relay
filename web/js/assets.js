@@ -374,16 +374,29 @@ export function createAssets(deps) {
 
   function open(kind) {
     if (kind) ui.kind = kind;
+    const wantPage = !!deps.hasPendingPage?.();
+    if (ui.close) {
+      const inPage = !!ui.root?.closest('.st-page');
+      const inModal = !!ui.root?.closest('.overlay');
+      const visible = ui.root?.isConnected && ((inPage && !ui.root.closest('.st-page').hidden) || inModal);
+      if (!visible || wantPage !== inPage) {
+        const prevClose = ui.close;
+        ui.close = null;
+        prevClose();
+      }
+    }
     if (!ui.close) {
       ui.root = h('div', { class: 'gal ast' });
+      let myClose = null;
       const opts = {
         title: '参考素材库',
         wide: true,
         cls: 'lib-modal gal-modal',
         body: ui.root,
-        onClose: () => { ui.close = null; ui.sel = null; },
+        onClose: () => { if (ui.close === myClose) ui.close = null; ui.sel = null; },
       };
-      ui.close = deps.openPage?.(opts) || deps.openModal(opts);
+      myClose = deps.openPage?.(opts) || deps.openModal(opts);
+      ui.close = myClose;
       ui.root.addEventListener('dragover', (e) => { e.preventDefault(); e.stopPropagation(); });
       ui.root.addEventListener('drop', (e) => {
         e.preventDefault();
@@ -460,7 +473,7 @@ export function createAssets(deps) {
     ui.batch = h('div', { class: 'gal-batch' });
     const hint = h('div', { class: 'hint' }, ui.kind === 'vibe'
       ? '点一下用于当前生图，再点一下取消。氛围参考编码过一次后，编码会存在这里，换电脑、换浏览器再用也不用再花 2 Anlas。'
-      : '点一下用于当前生图（角色参考同时只能用一张）。');
+      : '点一下用于当前生图，再点一下移出（精准参考支持多张角色 / 风格 / 服装混搭）。');
     root.replaceChildren(...[usage, kinds, tools, catRow, catBar, ui.batch, ui.grid, hint].filter(Boolean));
     paintGrid();
     if (focused) {
@@ -480,7 +493,7 @@ export function createAssets(deps) {
       const encs = x.encodings.map((e) => `${deps.modelName(e.model)} · 信息量 ${e.info}`);
       const sub = x.kind === 'vibe'
         ? `强度 ${x.params.strength} · 信息量 ${x.params.info}${x.encodings.length ? ' · 已编码' : ''}`
-        : `${{ character: '角色', style: '风格', 'character&style': '角色+风格' }[x.params.type]} · 强度 ${x.params.strength}`;
+        : `${{ character: '角色', style: '风格', 'character&style': '角色+风格', costume: '服装' }[x.params.type] || '角色'} · 强度 ${x.params.strength}`;
       const tip = [label(x), x.category ? `分类：${x.category}` : '', encs.length ? `已存编码：\n${encs.join('\n')}` : '', x.size ? '' : '（只有编码，没有原图）'].filter(Boolean).join('\n');
       const more = h('button', { type: 'button', class: 'gal-more', title: '更多', onclick: (e) => { e.stopPropagation(); itemMenu(x, e.currentTarget); } }, icon('more', 14));
       return h('div', {

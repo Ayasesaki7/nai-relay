@@ -116,7 +116,26 @@ export function hashString(str) {
 // ---------- 图片 ----------
 
 export async function loadBitmap(blob) {
-  return createImageBitmap(blob);
+  if (typeof createImageBitmap === 'function') {
+    try {
+      return await createImageBitmap(blob);
+    } catch {}
+  }
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('浏览器不支持该图片格式'));
+      el.src = url;
+    });
+    img.width = img.naturalWidth || img.width;
+    img.height = img.naturalHeight || img.height;
+    img.close = () => {};
+    return img;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 function canvasOf(w, h) {
@@ -128,7 +147,7 @@ function canvasOf(w, h) {
 
 const canvasBlob = (c, type = 'image/png', q) => new Promise((r) => c.toBlob(r, type, q));
 
-// 角色参考 / Vibe：等比缩放后黑边补齐到 NAI 接受的三种尺寸之一
+// 角色参考 / Vibe（V4.5）：等比缩放后黑边补齐到 NAI 接受的三种尺寸之一
 export async function padForReference(blob) {
   const bmp = await loadBitmap(blob);
   const targets = [[1024, 1536], [1536, 1024], [1472, 1472]];
@@ -143,6 +162,51 @@ export async function padForReference(blob) {
   ctx.fillRect(0, 0, tw, th);
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(bmp, Math.floor((tw - w) / 2), Math.floor((th - h) / 2), w, h);
+  bmp.close();
+  return blobToB64(await canvasBlob(c));
+}
+
+const V5_REF_BUCKETS = [
+  [256, 4096], [256, 4032], [256, 3968], [256, 3904], [256, 3840], [256, 3776], [256, 3712], [256, 3648],
+  [256, 3584], [256, 3520], [256, 3456], [256, 3392], [256, 3328], [320, 3264], [320, 3200], [320, 3136],
+  [320, 3072], [320, 3008], [320, 2944], [320, 2880], [320, 2816], [320, 2752], [384, 2688], [384, 2624],
+  [384, 2560], [384, 2496], [384, 2432], [384, 2368], [448, 2304], [448, 2240], [448, 2176], [448, 2112],
+  [512, 2048], [512, 1984], [512, 1920], [512, 1856], [576, 1792], [576, 1728], [576, 1664], [640, 1600],
+  [640, 1536], [704, 1472], [704, 1408], [768, 1344], [768, 1280], [832, 1216], [896, 1152], [960, 1088],
+  [1024, 1024], [1088, 960], [1152, 896], [1216, 832], [1280, 768], [1344, 768], [1408, 704], [1472, 704],
+  [1536, 640], [1600, 640], [1664, 576], [1728, 576], [1792, 576], [1856, 512], [1920, 512], [1984, 512],
+  [2048, 512], [2112, 448], [2176, 448], [2240, 448], [2304, 448], [2368, 384], [2432, 384], [2496, 384],
+  [2560, 384], [2624, 384], [2688, 384], [2752, 320], [2816, 320], [2880, 320], [2944, 320], [3008, 320],
+  [3072, 320], [3136, 320], [3200, 320], [3264, 320], [3328, 256], [3392, 256], [3456, 256], [3520, 256],
+  [3584, 256], [3648, 256], [3712, 256], [3776, 256], [3840, 256], [3904, 256], [3968, 256], [4032, 256],
+  [4096, 256],
+];
+
+// V5 精准参考（bucketCharacterReferences）：按官网 module 589161 等比缩放并居中裁切到最近的长宽比桶（无黑边）
+export async function bucketForReference(blob) {
+  const bmp = await loadBitmap(blob);
+  const e = bmp.width;
+  const t = bmp.height;
+  const logRatio = Math.log(Math.max(e, 1) / Math.max(t, 1));
+  let best = V5_REF_BUCKETS[0];
+  let bestDiff = Math.abs(logRatio - Math.log(best[0] / best[1]));
+  for (const b of V5_REF_BUCKETS) {
+    const diff = Math.abs(logRatio - Math.log(b[0] / b[1]));
+    if (diff < bestDiff) {
+      best = b;
+      bestDiff = diff;
+    }
+  }
+  const [tw, th] = best;
+  const scale = Math.max(tw / e, th / t);
+  const rw = Math.max(Math.floor(e * scale + 0.5), tw);
+  const rh = Math.max(Math.floor(t * scale + 0.5), th);
+  const left = Math.floor((rw - tw) / 2);
+  const top = Math.floor((rh - th) / 2);
+  const c = canvasOf(tw, th);
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(bmp, -left, -top, rw, rh);
   bmp.close();
   return blobToB64(await canvasBlob(c));
 }

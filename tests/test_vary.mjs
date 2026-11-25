@@ -45,12 +45,67 @@ test('pickVaryRefs respects explicitly empty recorded refs instead of leaking un
   assert.equal(picked.vibeSource, null);
 });
 
-test('pickVaryRefs strips charRefs and vibes for V5 models', () => {
-  const picked = pickVaryRefs({ charRefs: [CHAR_A], vibes: [VIBE_1] }, { charRefs: [CHAR_B], vibes: [VIBE_1] }, 'nai-diffusion-5-full');
-  assert.deepEqual(picked.charRefs, []);
+test('pickVaryRefs keeps charRefs (including V5 outfit refs) and strips vibes for V5 models', () => {
+  const OUT_C = Object.freeze({ hash: 'hC', b64: 'Q0ND', type: 'costume', strength: 2.5, fidelity: 1 });
+  const picked = pickVaryRefs({ charRefs: [CHAR_A, OUT_C], vibes: [VIBE_1] }, { charRefs: [CHAR_B], vibes: [VIBE_1] }, 'nai-diffusion-5-full');
+  assert.equal(picked.charRefs.length, 2);
+  assert.equal(picked.charRefs[0].hash, 'hA');
+  assert.equal(picked.charRefs[1].type, 'costume');
   assert.deepEqual(picked.vibes, []);
-  assert.equal(picked.charSource, null);
+  assert.equal(picked.charSource, 'record');
   assert.equal(picked.vibeSource, null);
+
+  // V4.5 skips costume (outfit) references
+  const pickedV45 = pickVaryRefs({ charRefs: [CHAR_A, OUT_C], vibes: [] }, { charRefs: [], vibes: [] }, 'nai-diffusion-4-5-full');
+  assert.equal(pickedV45.charRefs.length, 1);
+  assert.equal(pickedV45.charRefs[0].hash, 'hA');
+});
+
+test('buildGenerateBody handles V5 Precise Reference captions, strength up to 5.0, and omits charRefs during V5 infill', () => {
+  const v5State = {
+    modelId: 'nai-diffusion-5-full',
+    prompt: '1girl, standing',
+    negative: '',
+    ucPreset: 'heavy',
+    quality: true,
+    characters: [],
+    autoPosition: true,
+    width: 832,
+    height: 1216,
+    steps: 23,
+    scale: 7,
+    sampler: 'k_euler_ancestral',
+    noiseSchedule: 'karras',
+    cfgRescale: 0,
+    nSamples: 1,
+    variety: false,
+    transparent: false,
+    base: null,
+    charRefs: [
+      { b64: 'UEFE', b64V5: 'QlVDS0VU', type: 'character', preferSameOutfit: true, strength: 1.5, fidelity: 0.6 },
+      { b64: 'U1RZ', type: 'character&style', preferSameOutfit: false, strength: 3.2, fidelity: 0.5 },
+      { b64: 'T1VU', type: 'costume', strength: 2.0 },
+    ],
+    vibes: [],
+  };
+  const body = buildGenerateBody(v5State, { seed: 42 });
+  assert.deepEqual(body.parameters.director_reference_images, ['QlVDS0VU', 'U1RZ', 'T1VU']);
+  assert.deepEqual(body.parameters.director_reference_descriptions, [
+    { caption: { base_caption: 'character_mainoutfit', char_captions: [] }, legacy_uc: false },
+    { caption: { base_caption: 'character&style_anyoutfit', char_captions: [] }, legacy_uc: false },
+    { caption: { base_caption: 'costume', char_captions: [] }, legacy_uc: false },
+  ]);
+  assert.deepEqual(body.parameters.director_reference_strength_values, [1.5, 3.2, 2.0]);
+  assert.deepEqual(body.parameters.director_reference_secondary_strength_values, [0, 0, 0]);
+  assert.deepEqual(body.parameters.director_reference_information_extracted, [1, 1, 1]);
+
+  // V5 Full inpainting does not support Precise Reference yet
+  const infillBody = buildGenerateBody({
+    ...v5State,
+    base: { b64: 'QkFTRQ==', width: 832, height: 1216, strength: 0.7, noise: 0, mask: 'TUFT' },
+  }, { seed: 42 });
+  assert.equal(infillBody.action, 'infill');
+  assert.equal(infillBody.parameters.director_reference_images, undefined);
 });
 
 test('buildGenerateBody includes director_reference fields for V4.5 img2img variations with charRefs', () => {

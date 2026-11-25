@@ -93,8 +93,10 @@ class AssetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.upload(MEMBER, {'kind': 'ref'}, thumb=b'', image=b'')).status_code, 400)
 
     async def test_ref_and_dedupe_per_kind(self):
-        a = (await self.upload(MEMBER, {'kind': 'ref', 'params': {'type': 'style', 'strength': 2}})).json()
+        a = (await self.upload(MEMBER, {'kind': 'ref', 'params': {'type': 'style', 'strength': 9}})).json()
         self.assertEqual(a['item']['params'], {'type': 'style', 'strength': 1.0, 'fidelity': 0.8})
+        v5_ref = (await self.upload(MEMBER, {'kind': 'ref', 'params': {'type': 'costume', 'strength': 3.5, 'preferSameOutfit': True}}, image=b'\x89PNG\r\n\x1a\n' + b'x' * 32)).json()
+        self.assertEqual(v5_ref['item']['params'], {'type': 'costume', 'strength': 3.5, 'fidelity': 0.8, 'preferSameOutfit': True})
         self.assertTrue((await self.upload(MEMBER, {'kind': 'ref'})).json()['existed'])
         self.assertFalse((await self.upload(MEMBER, {'kind': 'vibe'})).json()['existed'])
         self.assertEqual((await self.upload(MEMBER, {'kind': 'nope'})).status_code, 400)

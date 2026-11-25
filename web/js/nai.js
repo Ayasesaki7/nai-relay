@@ -12,8 +12,14 @@ export const MODELS = [
 export const modelById = (id) => MODELS.find((m) => m.id === id) || MODELS[2];
 
 const CAPS = {
-  v45: { vibe: true, charRef: true, variety: true, noiseSchedule: true, transparency: false, autoText: false, maxCharacters: 6 },
-  v5: { vibe: false, charRef: false, variety: false, noiseSchedule: false, transparency: true, autoText: true, maxCharacters: 32 },
+  v45: {
+    vibe: true, charRef: true, charRefInpainting: true, charRefFidelity: true, charRefStrengthMax: 1,
+    outfitRef: false, variety: true, noiseSchedule: true, transparency: false, autoText: false, maxCharacters: 6,
+  },
+  v5: {
+    vibe: false, charRef: true, charRefInpainting: false, charRefFidelity: false, charRefStrengthMax: 5,
+    outfitRef: true, variety: false, noiseSchedule: false, transparency: true, autoText: true, maxCharacters: 32,
+  },
 };
 export const capsOf = (model) => (model.v5 ? CAPS.v5 : CAPS.v45);
 
@@ -65,7 +71,27 @@ export const REF_TYPES = [
   ['character', '角色'],
   ['style', '风格'],
   ['character&style', '角色+风格'],
+  ['costume', '服装'],
 ];
+
+export function refTypesFor(caps) {
+  return caps?.outfitRef ? REF_TYPES : REF_TYPES.filter(([k]) => k !== 'costume');
+}
+
+export function refBaseCaption(ref, caps) {
+  const type = ref?.type || 'character&style';
+  if (!caps?.outfitRef) return type === 'costume' ? 'character' : type;
+  const preferOutfit = ref?.preferSameOutfit ?? (type === 'character&style');
+  if (type === 'character') return preferOutfit ? 'character_mainoutfit' : 'character';
+  if (type === 'character&style') return preferOutfit ? 'character&style' : 'character&style_anyoutfit';
+  return type;
+}
+
+export function activeCharRefs(charRefs, caps, action = 'generate') {
+  if (!caps?.charRef || !Array.isArray(charRefs)) return [];
+  if (action === 'infill' && !caps.charRefInpainting) return [];
+  return charRefs.filter((r) => r && r.enabled !== false && (caps.outfitRef || r.type !== 'costume'));
+}
 
 export const DIRECTOR_TOOLS = [
   { id: 'bg-removal', label: '去除背景' },
@@ -128,7 +154,9 @@ export function pickVaryRefs(rec, current, modelId) {
   const hasSavedChar = Array.isArray(rec?.charRefs);
   const hasSavedVibe = Array.isArray(rec?.vibes);
   const rawChar = hasSavedChar ? rec.charRefs : (current?.charRefs || []);
-  const charRefs = c.charRef ? rawChar.map((x) => ({ ...x })) : [];
+  const charRefs = c.charRef
+    ? rawChar.filter((x) => x && (c.outfitRef || x.type !== 'costume')).map((x) => ({ ...x }))
+    : [];
   const rawVibe = hasSavedVibe ? rec.vibes : (current?.vibes || []);
   const vibes = c.vibe && !charRefs.length ? rawVibe.map((x) => ({ ...x })) : [];
   return {
@@ -215,13 +243,13 @@ export function buildGenerateBody(s, { seed, vibes = [], stream = false }) {
   }
   if (action === 'infill') p.mask = s.base.mask;
 
-  // 角色参考与 Vibe 互斥：两者都发会返回损坏的图片，与官网一致优先角色参考
-  const refs = caps.charRef ? s.charRefs : [];
+  // 精准参考与 Vibe 互斥：两者都发会返回损坏的图片，与官网一致优先精准参考；V5 局部重绘暂不支持精准参考
+  const refs = activeCharRefs(s.charRefs, caps, action);
   if (refs.length) {
-    p.director_reference_images = refs.map((r) => r.b64);
-    p.director_reference_descriptions = refs.map((r) => ({ caption: { base_caption: r.type, char_captions: [] }, legacy_uc: false }));
-    p.director_reference_strength_values = refs.map((r) => r.strength);
-    p.director_reference_secondary_strength_values = refs.map((r) => +(1 - r.fidelity).toFixed(3)); // 接口上 fidelity 是反的
+    p.director_reference_images = refs.map((r) => (bodyModel.v5 && r.b64V5 ? r.b64V5 : r.b64));
+    p.director_reference_descriptions = refs.map((r) => ({ caption: { base_caption: refBaseCaption(r, caps), char_captions: [] }, legacy_uc: false }));
+    p.director_reference_strength_values = refs.map((r) => Math.min(caps.charRefStrengthMax || 1, Math.max(0, Number(r.strength ?? 1))));
+    p.director_reference_secondary_strength_values = refs.map((r) => (caps.charRefFidelity ? +(1 - (r.fidelity ?? 0.8)).toFixed(3) : 0)); // 接口上 fidelity 是反的，V5 固定为 0 (fidelity=1)
     p.director_reference_information_extracted = refs.map(() => 1);
   } else if (caps.vibe && vibes.length) {
     p.reference_image_multiple = vibes.map((v) => v.encoded);
@@ -239,66 +267,67 @@ export function buildGenerateBody(s, { seed, vibes = [], stream = false }) {
   };
 }
 
-// 价格公式取自官网前端（经 NAIWeaver 移植），不保证与实际扣费完全一致
-// Opus 免费：单张、无底图、≤1024×1024、≤28 步；V5 改为消耗额度电池
-// 角色参考每张 +5（Opus 也收），Vibe 超过 4 张后每张 +2
 // ---------- 点数估算 ----------
-// 公式照搬 NAI 官方前端（2026-11 的 novelai.net/image 打包代码），结果仍以实际扣费为准
+// 照搬 Aaalice_NAI_Launcher (lib/core/services/anlas_calculator.dart) 的精确公式，结果仍以实际扣费为准
 
-const stepCost = (area, steps) => Math.ceil(2.951823174884865e-6 * area + 5.753298233447344e-7 * area * steps);
+const AREA_COEFF = 2.951823174884865e-6;
+const STEP_AREA_COEFF = 5.753298233447344e-7;
+const MAX_PER_SAMPLE_COST = 140;
+const UPSCALE_OPUS_FREE_PIXELS = 640 * 640;
+
+const stepCost = (area, steps, stepFactor = 1) => Math.ceil(AREA_COEFF * area + STEP_AREA_COEFF * area * steps * stepFactor);
 const opusActive = (sub) => !!(sub?.isOpus && sub.active);
 // V5 的免费张数走额度，额度用完（isNegative）就不再免费
 const v5AllowanceOut = (sub) => !!sub?.usage?.isNegative;
 
 export function estimateCost(s, sub) {
   const model = modelById(s.modelId);
-  const caps = capsOf(model);
-  const n = s.nSamples;
+  const action = actionOf(s);
+  const bodyModel = action === 'infill' && model.v5 && model.curated ? modelById('nai-diffusion-4-5-curated') : model;
+  const caps = capsOf(bodyModel);
+  const n = Math.max(0, Number(s.nSamples) || 0);
   const area = s.width * s.height;
-  const strength = s.base && !s.base.mask ? s.base.strength : 1;
-  let per = stepCost(area, s.steps);
-  if (model.v5) per *= 1.5;
+  // img2img 与 infill 均按底图 strength 折算；文生图 strength = 1
+  const strength = s.base ? (Number(s.base.strength) || 1) : 1;
+  const multiplier = model.v5 ? 1.5 : 1.0;
+  let per = stepCost(area, s.steps) * multiplier;
   per = Math.max(Math.ceil(per * strength), 2);
-  const refs = caps.charRef ? s.charRefs.length : 0;
-  const vibes = caps.vibe && !refs ? s.vibes.length : 0;
+  const invalid = per > MAX_PER_SAMPLE_COST;
+  const refs = activeCharRefs(s.charRefs, caps, action).length;
+  // infill 模式下不计 Vibe 费用
+  const vibes = caps.vibe && action !== 'infill' && !refs ? s.vibes.length : 0;
+  // 精准参考：每张参考图每样本 +5；Vibe：单次请求超过 4 张后每张 +2
   const extra = refs * 5 * n + Math.max(0, vibes - 4) * 2;
-  // Opus：1MP 以内、28 步以内、不带角色参考时，每批免掉一张
-  const discount = opusActive(sub) && !refs && area <= FREE_PIXELS && s.steps <= 28 && !(model.v5 && v5AllowanceOut(sub));
-  const paid = discount ? n - 1 : n;
-  const base = per * paid;
+  // Opus：1MP 以内、28 步以内时，每批免掉第 1 张基础费（精准参考不再取消 Opus 基础免费，其附加费单独叠加）
+  const discount = opusActive(sub) && area <= FREE_PIXELS && s.steps <= 28 && !(model.v5 && v5AllowanceOut(sub));
+  const paid = discount ? Math.max(n - 1, 0) : n;
+  const base = invalid ? 0 : per * paid;
   let kind = 'anlas';
-  if (discount && paid === 0) kind = model.v5 ? 'allowance' : 'free';
-  return { kind, base, extra, total: base + extra, per, discount };
+  if (invalid) kind = 'invalid';
+  else if (discount && paid === 0) kind = model.v5 ? 'allowance' : 'free';
+  return { kind, base, extra, total: base + extra, per, discount, invalid };
 }
 
 const UPSCALE_TIERS = [[1048576, 1], [1747627, 2], [2446678, 3], [3145728, 4]];
 
-/** 放大：只看原图像素数，不分会员等级；超出范围返回 null */
-export function upscaleCost(w, h) {
+/** 放大：按输入像素分档计费；Opus 用户 ≤ 640×640 免费；超出 3MP 返回 null */
+export function upscaleCost(w, h, sub = null) {
   const area = w * h;
-  for (const [limit, price] of UPSCALE_TIERS) if (area > 0 && area <= limit) return price;
+  if (!area || area <= 0) return null;
+  if (opusActive(sub) && area <= UPSCALE_OPUS_FREE_PIXELS) return 0;
+  for (const [limit, price] of UPSCALE_TIERS) if (area <= limit) return price;
   return null;
 }
 
 /**
- * 导演工具：按 V3 在 28 步的价格算。图先缩到 3MP 以内、再放到 1MP 左右；
- * Opus 在 1MP 以内免费，但去除背景一律收费（3 倍 + 5）。超出返回 null
+ * 导演工具（augment-image）：按 28 步线性公式算（低于 65536 像素按 65536 计）；
+ * Opus 在 ≤1024×1024 免费，但去除背景一律收费（cost * 3 + 5）。
  */
 export function directorCost(tool, w, h, sub) {
   let area = w * h;
-  if (!area) return null;
-  if (area > MAX_PIXELS) {
-    const k = Math.sqrt(MAX_PIXELS / area);
-    [w, h] = [Math.floor(w * k), Math.floor(h * k)];
-    area = w * h;
-  }
-  if (area < FREE_PIXELS) {
-    const k = Math.sqrt(FREE_PIXELS / area);
-    [w, h] = [Math.floor(w * k), Math.floor(h * k)];
-    area = w * h;
-  }
+  if (!area || area <= 0) return null;
+  if (area < 65536) area = 65536;
   const per = Math.max(stepCost(area, 28), 2);
-  if (per > 140) return null;
   if (tool === 'bg-removal') return per * 3 + 5;
   return opusActive(sub) && area <= FREE_PIXELS ? 0 : per;
 }

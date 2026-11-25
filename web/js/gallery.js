@@ -303,16 +303,29 @@ export function createGallery(deps) {
   function open(album) {
     if (album !== undefined) ui.album = album;
     ui.limit = PAGE;
+    const wantPage = !!deps.hasPendingPage?.();
+    if (ui.close) {
+      const inPage = !!ui.root?.closest('.st-page');
+      const inModal = !!ui.root?.closest('.overlay');
+      const visible = ui.root?.isConnected && ((inPage && !ui.root.closest('.st-page').hidden) || inModal);
+      if (!visible || wantPage !== inPage) {
+        const prevClose = ui.close;
+        ui.close = null;
+        prevClose();
+      }
+    }
     if (!ui.close) {
       ui.root = h('div', { class: 'gal' });
+      let myClose = null;
       const opts = {
         title: '云端图库',
         wide: true,
         cls: 'lib-modal gal-modal',
         body: ui.root,
-        onClose: () => { ui.close = null; ui.sel = null; ui.obs?.disconnect(); },
+        onClose: () => { if (ui.close === myClose) ui.close = null; ui.sel = null; ui.obs?.disconnect(); },
       };
-      ui.close = deps.openPage?.(opts) || deps.openModal(opts);
+      myClose = deps.openPage?.(opts) || deps.openModal(opts);
+      ui.close = myClose;
     }
     load(true);
     paint();

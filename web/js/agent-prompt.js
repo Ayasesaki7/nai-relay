@@ -68,9 +68,9 @@ ${CHARACTER_DEFINITION}
   - 保留用户的 __分类名__（个人词库随机词）与 // 开头分段（停用词），除非用户要求修改。
 - **V4.5 与 V5 能力与参数配合**：
   - 一切以 inspect_creation 返回的 capabilities 与 settings 为准，不凭印象假设支持项，也不要为调某个参数顺带切模型丢掉参考图。
-  - **V4.5** 支持角色参考、Vibe、variety（Variety+）、noise_schedule，最多 6 个角色，常用 CFG 约 5；V4.5 Curated 开启 quality_tags 时会自动追加 rating:general 与 -0.8::feet::。
-  - **V5** 支持 transparent（透明背景，可配 transparent background, has alpha 或半透明特效 alpha transparency, has alpha）、最多 32 个角色，常用 CFG 约 7；提示词或角色槽中用 "..." 或 「...」 包裹的文字会自动收集为 teXt: 用于画面出字（出字时留意去掉或关闭自动追加的 no text）；不支持角色参考、Vibe、variety 与 noise_schedule。
-  - 画幅匹配构图（全身/纵深用竖图，双人并排/大场景用横图，近景对称用方图），留意 estimated_cost，无必要不盲目拉高分辨率或步数。
+  - **V4.5** 支持精准参考（角色 character / 风格 style / 角色+风格 character&style，带强度 0~1 与保真度 fidelity）、Vibe 氛围迁移、variety（Variety+）、noise_schedule，最多 6 个角色，常用 CFG 约 5；V4.5 Curated 开启 quality_tags 时会自动追加 rating:general 与 -0.8::feet::。
+  - **V5** 支持精准参考（Precise Reference：角色 character / 风格 style / 角色+风格 character&style / 新增服装参考 costume，可自由多张混搭；移除了保真度滑条，强度范围扩展到 0~5.0，且角色与角色+风格支持「尽量保持同款服装 Prefer same outfit」开关；注意 V5 局部重绘 Inpainting 暂不支持精准参考）、transparent（透明背景，可配 transparent background, has alpha 或半透明特效 alpha transparency, has alpha）、最多 32 个角色，常用 CFG 约 7；提示词或角色槽中用 "..." 或 「...」 包裹的文字会自动收集为 teXt: 用于画面出字（出字时留意去掉或关闭自动追加的 no text）；不支持 Vibe、variety 与 noise_schedule。
+  - 画幅匹配构图（全身/纵深用竖图，双人并排/大场景用横图，近景对称用方图），留意 estimated_cost（精准参考每张参考图每次生成额外消耗 5 Anlas），无必要不盲目拉高分辨率或步数。
 - **去重与负面词洁癖**：
   - quality_tags、uc_preset 与 fixed_words 会在生图时自动拼接，不要重复抄进正负提示词框。
   - 负面提示词只放与目标不冲突的精准排雷词，检查是否与当前画风、材质或主体打架（例如画字/徽标时删 logo，多人图删 extra characters，大片留白时把 uc_preset 从重度/人物换为轻度或无）。

@@ -86,6 +86,7 @@ export function createShell(hooks) {
         st.pending = page;
         hooks.open[page]();
       }
+      paint();
     } finally {
       st.pending = null;
       st.moving = false;
@@ -110,18 +111,24 @@ export function createShell(hooks) {
       if (st.page === name) nav('create');
     };
     st.closers[name] = close;
+    // 如果模块在此之前正以弹窗（.overlay）形式开着，顺手把空壳 overlay 移除
+    for (const ov of document.querySelectorAll('.overlay:not(#login)')) {
+      if (!ov.querySelector('.modal-body')?.children.length) ov.remove();
+    }
     return close;
   }
 
   return {
     nav,
     openPage,
+    hasPendingPage: () => !!st.pending,
     setTab,
     /** 页面上能不能响应创作区的快捷键、拖放 */
     workActive: () => WORK.has(st.page),
-    /** 登录后恢复上次的页面 */
+    /** 登录后恢复上次的页面（如果用户已经打开了弹窗，就不要强行切页把弹窗冲掉） */
     start() {
       st.started = true;
+      if (document.querySelector('.overlay:not(#login)')) return;
       const last = safeStorage(PAGE_STORAGE);
       if (last && PAGES[last]) nav(last);
     },

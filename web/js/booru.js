@@ -181,21 +181,32 @@ export function createBooru(deps) {
   }
 
   async function open() {
-    if (ui.close) return;
+    const wantPage = !!deps.hasPendingPage?.();
+    if (ui.close) {
+      const inPage = !!ui.body?.closest('.st-page');
+      const inModal = !!ui.body?.closest('.overlay');
+      const visible = ui.body?.isConnected && ((inPage && !ui.body.closest('.st-page').hidden) || inModal);
+      if (visible && wantPage === inPage) return;
+      const prevClose = ui.close;
+      ui.close = null;
+      prevClose();
+    }
     ui.body = h('div', { class: 'gal bru' });
+    let myClose = null;
     const opts = {
       title: '灵感画廊',
       cls: 'gal-modal bru-modal',
       body: ui.body,
       onClose: () => {
-        ui.close = null;
+        if (ui.close === myClose) ui.close = null;
         ui.detail = null;
         ui.gen++;
         ui.obs?.disconnect();
         releaseAll();
       },
     };
-    ui.close = deps.openPage?.(opts) || deps.openModal(opts);
+    myClose = deps.openPage?.(opts) || deps.openModal(opts);
+    ui.close = myClose;
     if (favs.state === 'idle' || favs.state === 'error') favs.load();
     paint();
     if (!ui.sources) {
