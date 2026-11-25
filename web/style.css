@@ -242,6 +242,15 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 input:disabled { opacity: 0.5; }
 textarea { resize: vertical; min-height: 44px; line-height: 1.55; font-size: 13px; }
 textarea.tag-input { font-family: var(--font); }
+.ta-wrap { display: flex; flex-direction: column; }
+.ta-count {
+  align-self: flex-end;
+  margin-top: 3px;
+  color: var(--muted);
+  font: 11px/1.3 var(--mono);
+  user-select: none;
+}
+.ta-count:empty { display: none; }
 select {
   appearance: none;
   padding-right: 28px;

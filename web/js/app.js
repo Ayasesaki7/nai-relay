@@ -1,6 +1,6 @@
 import * as N from './nai.js';
 import { createTagPanel, CJK, toPrompt, fmtCount } from './tags.js';
-import { createTagBoard, resolvePrompt, history, resetHistories, attachWeightHighlight, refreshWeightHighlights } from './prompt.js';
+import { createTagBoard, resolvePrompt, splitPrompt, history, resetHistories, attachWeightHighlight, refreshWeightHighlights } from './prompt.js';
 import { createLibrary } from './library.js';
 import { createGallery } from './gallery.js';
 import { createQueue } from './queue.js';
@@ -690,6 +690,23 @@ function paintStreamToggle() {
   b.title = on ? '流式生图已开启（点击切换为传统整图生成）' : '流式生图已关闭（点击开启实时去噪预览）';
 }
 
+function countPromptTags(text) {
+  return splitPrompt(text || '').filter((s) => !s.trim().startsWith('//')).length;
+}
+
+function updatePromptCounts() {
+  const pe = $('#prompt-count');
+  const ne = $('#negative-count');
+  if (pe) {
+    const n = countPromptTags(S.prompt);
+    pe.textContent = n ? `${n} 词` : '';
+  }
+  if (ne) {
+    const n = countPromptTags(S.negative);
+    ne.textContent = n ? `${n} 词` : '';
+  }
+}
+
 function syncControls() {
   for (const el of document.querySelectorAll('[data-key]')) {
     const v = S[el.dataset.key];
@@ -701,10 +718,12 @@ function syncControls() {
   refreshBoards();
   library.renderBar();
   paintStreamToggle();
+  updatePromptCounts();
 }
 
 function changed(key) {
   save();
+  if (key === 'prompt' || key === 'negative') updatePromptCounts();
   if (key === 'width' || key === 'height') renderSizes();
   if (key === 'autoPosition') renderCharacters();
   if (key === 'nSamples') renderNSamples();

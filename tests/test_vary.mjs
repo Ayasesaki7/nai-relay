@@ -145,7 +145,7 @@ test('buildGenerateBody includes director_reference fields for V4.5 img2img vari
   assert.equal(body.parameters.reference_image_multiple, undefined);
 });
 
-test('estimateCost accounts for charRef surcharge and Opus discount removal on 4-image variations', () => {
+test('estimateCost accounts for charRef surcharge while keeping Opus first-image discount on 4-image variations', () => {
   const opus = { isOpus: true, active: true };
   const baseState = {
     modelId: 'nai-diffusion-4-5-full',
@@ -161,8 +161,8 @@ test('estimateCost accounts for charRef surcharge and Opus discount removal on 4
   const withRef = estimateCost({ ...baseState, charRefs: [{ ...CHAR_A }] }, opus);
   assert.equal(withoutRef.discount, true);
   assert.equal(withoutRef.extra, 0);
-  assert.equal(withRef.discount, false);
+  assert.equal(withRef.discount, true);
   assert.equal(withRef.extra, 20);
-  assert.equal(withRef.total, withRef.per * 4 + 20);
+  assert.equal(withRef.total, withRef.per * 3 + 20);
   assert.ok(withRef.total > withoutRef.total);
 });
