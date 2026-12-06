@@ -143,6 +143,7 @@ const queue = createQueue({
   openModal: (...a) => openModal(...a),
   confirmDialog: (...a) => confirmDialog(...a),
   freeze: () => freezeState(),
+  clearSeed: () => { S.seed = ''; syncControls(); save(); toast('种子已改成随机', 'ok'); },
   problem: (st) => generateProblem(st),
   cost: (st) => {
     const c = costInfo(st);
@@ -719,6 +720,26 @@ function syncControls() {
   library.renderBar();
   paintStreamToggle();
   updatePromptCounts();
+  paintSeedLock();
+}
+
+/** 种子固定时在生成按钮上方提示（新版界面种子框在「尺寸参数」页，平时看不到） */
+function paintSeedLock() {
+  const bar = document.querySelector('.gen-bar');
+  if (!bar) return;
+  let el = $('#seed-lock');
+  if (!el) {
+    el = h('div', { class: 'seed-lock', id: 'seed-lock', hidden: true },
+      icon('hash', 13), h('span', { class: 'seed-lock-text' }),
+      h('button', { type: 'button', class: 'seed-lock-x', title: '改成随机种子', onclick: () => { S.seed = ''; syncControls(); save(); toast('种子已改成随机', 'ok'); } }, '改随机'));
+    bar.before(el);
+  }
+  const on = S.seed !== '' && S.seed != null;
+  el.hidden = !on;
+  if (on) {
+    el.querySelector('.seed-lock-text').textContent = `种子已固定 ${S.seed}，每次出图构图都很像`;
+    el.title = '种子固定时，同样的设置出的图构图基本一样，换提示词也只是细节变化';
+  }
 }
 
 function changed(key) {
@@ -728,6 +749,7 @@ function changed(key) {
   if (key === 'autoPosition') renderCharacters();
   if (key === 'nSamples') renderNSamples();
   if (key === 'streamPreview') paintStreamToggle();
+  if (key === 'seed') paintSeedLock();
   updateCost();
 }
 
@@ -2465,7 +2487,7 @@ const IMPORT_GROUPS = [
   ['negative', '负面提示词', ['negative', 'ucPreset'], (p) => p.negative || p.ucPreset !== 'none'],
   ['characters', '角色', ['characters', 'autoPosition'], (p) => p.characters.length],
   ['settings', '尺寸和参数', ['modelId', 'width', 'height', 'steps', 'scale', 'cfgRescale', 'sampler', 'noiseSchedule', 'variety'], () => true],
-  ['seed', '种子', ['seed'], (p) => p.seed],
+  ['seed', '种子（会固定种子）', ['seed'], (p) => p.seed],
 ];
 
 async function handleImported(blob) {
@@ -2483,7 +2505,8 @@ function importDialog(blob, meta, opts = {}) {
   const url = URL.createObjectURL(blob);
   const p = opts.params ? { characters: [], ucPreset: 'none', ...library.stripFixed(opts.params) } : meta ? parseMeta(meta) : null;
   const groups = p ? IMPORT_GROUPS.filter((g) => g[3](p)) : [];
-  const picked = new Set(groups.map((g) => g[0]));
+  // 种子默认不导入：导进来就固定了，之后每张图构图都一样，很容易没注意到
+  const picked = new Set(groups.map((g) => g[0]).filter((id) => id !== 'seed'));
   const info = [];
   if (p) {
     const facts = [p.width && p.height ? `${p.width}×${p.height}` : '', p.steps ? `${p.steps} 步` : '',
@@ -2498,7 +2521,7 @@ function importDialog(blob, meta, opts = {}) {
     info.push(h('p', { class: 'muted', style: { margin: 0 } }, '这张图里没有找到 NAI 的生成参数（可能被压缩或转存过）。可以把它当作底图或参考图。'));
   }
   const checks = groups.map(([id, label]) => h('label', { class: 'check' },
-    h('input', { type: 'checkbox', checked: true, onchange: (e) => { if (e.target.checked) picked.add(id); else picked.delete(id); } }),
+    h('input', { type: 'checkbox', checked: picked.has(id), onchange: (e) => { if (e.target.checked) picked.add(id); else picked.delete(id); } }),
     h('span', {}, label)));
   const act = (fn) => async () => {
     close();

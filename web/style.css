@@ -2962,3 +2962,24 @@ body.agent-on .top-agent { background: var(--accent-soft); border-color: var(--a
     transition-duration: 0.01ms !important;
   }
 }
+
+/* 种子固定提示 */
+.seed-lock {
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px 16px; border-top: 1px solid var(--line);
+  background: var(--panel); color: var(--warn, #f0b35a); font-size: 12px;
+}
+.seed-lock[hidden] { display: none; }
+.seed-lock-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.seed-lock-x {
+  flex: none; height: 24px; padding: 0 10px; border-radius: 6px; cursor: pointer;
+  border: 1px solid var(--line-2); background: var(--panel-3); color: var(--text); font-size: 12px;
+}
+.seed-lock-x:hover { border-color: var(--accent); }
+.q-seed-warn {
+  flex-basis: 100%; display: flex; align-items: center; gap: 10px; margin-top: 6px;
+  padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 1.5;
+  background: rgba(240, 179, 90, 0.1); border: 1px solid rgba(240, 179, 90, 0.35); color: var(--warn, #f0b35a);
+}
+.q-seed-warn span { flex: 1; min-width: 0; }
+.q-seed-warn .btn { flex: none; }

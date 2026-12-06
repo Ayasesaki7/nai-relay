@@ -387,7 +387,12 @@ export function createQueue(deps) {
       if (add(+input.value)) toast(`已加入批量任务：${ui.runs} 次`, 'ok', 1800);
     };
     input.addEventListener('keydown', (e) => e.key === 'Enter' && go());
-    return h('div', { class: 'q-add' },
+    // 种子固定时每组都从同一个种子起跑，换了提示词构图和动作也基本不变，要说清楚
+    const fixed = state.seed !== '' && state.seed != null;
+    const seedWarn = fixed && deps.clearSeed ? h('div', { class: 'q-seed-warn' },
+      h('span', {}, `种子固定为 ${state.seed}：每组都从这个种子开始（每次 +1），换提示词后构图和动作也会很像。想要每张都不一样，改成随机。`),
+      h('button', { class: 'btn small', type: 'button', onclick: () => { deps.clearSeed(); row.replaceWith(addRow()); } }, '改成随机')) : null;
+    const row = h('div', { class: 'q-add' },
       h('div', { class: 'q-add-what' },
         h('b', {}, '当前设置'),
         h('span', { class: 'q-title', title: d.title }, problem || d.title || '（无提示词）'),
@@ -395,7 +400,9 @@ export function createQueue(deps) {
       h('div', { class: 'q-add-go' },
         h('label', {}, '跑', input, '次'),
         h('button', { class: 'btn primary small', type: 'button', disabled: !!problem, onclick: go }, icon('plus', 14), '加入队列'),
-        note));
+        note),
+      seedWarn);
+    return row;
   }
 
   function matrixRow() {
