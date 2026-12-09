@@ -380,7 +380,7 @@ export function createApi(getKey, onUnauthorized) {
       } catch {}
       if (res.status === 401 && msg === 'Invalid proxy key') onUnauthorized();
       // 助手的报错服务器已经写好了中文，不要套 NAI 的解释（429、402 意思不一样）
-      throw new ApiError(res.status, path.startsWith('/proxy/agent/') ? msg : explain(res.status, msg), j);
+      throw new ApiError(res.status, path.startsWith('/proxy/agent/') ? msg : explain(res.status, msg, j), j);
     }
     if (stream) return res;
     if (blob) return res.blob();
@@ -388,6 +388,7 @@ export function createApi(getKey, onUnauthorized) {
   }
   return {
     me: () => request('GET', '/proxy/me'),
+    mePreferences: (body) => request('PATCH', '/proxy/me/preferences', { json: body }),
     subscription: () => request('GET', '/user/subscription'),
     generate: (body, signal) => request('POST', '/ai/generate-image', { json: body, signal, binary: true }),
     generateStream: (body, signal) => request('POST', '/ai/generate-image-stream', { json: body, signal, stream: true }),
@@ -433,10 +434,13 @@ export function createApi(getKey, onUnauthorized) {
   };
 }
 
-function explain(status, msg) {
+export function explain(status, msg, data = null) {
   if (status === 401) return msg === 'Invalid proxy key' ? '访问密钥无效' : `NAI 鉴权失败：${msg}`;
   if (status === 402) return `Anlas 不足或订阅无效：${msg}`;
-  if (status === 429) return `NAI 限流（可能有人在官网同时生成）：${msg}`;
+  if (status === 429) {
+    if (data?.source === 'proxy' || /^(?:已达到|鉴权失败)/.test(msg || '')) return msg;
+    return `NAI 限流（可能有人在官网同时生成）：${msg}`;
+  }
   if (status === 503) return '排队超时，前面的生成还没结束';
   if (status === 413 || status === 507) return msg;
   return `${status} ${msg}`;

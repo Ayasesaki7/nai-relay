@@ -9,15 +9,26 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 
-from . import config
+from . import billing, config
 from . import logger as log
 from .control import ControlStore
 from .management import bearer, create_router
+from .security import (
+    AuthRateLimiter,
+    BadContentLengthError,
+    BodyTooLargeError,
+    MAIN_SECURITY_HEADERS,
+    MANAGE_SECURITY_HEADERS,
+    ScopedCORSMiddleware,
+    client_ip,
+    read_body_limited,
+    redact_secrets,
+)
 from .tags import TagDict, create_tag_router, keep_updated, DICT_FILE
+from .usage import UsageTracker
 from .userdata import UserData, create_userdata_router
 from .gallery import Gallery, create_gallery_router
 from .assets import Assets, create_assets_router
@@ -90,8 +101,49 @@ class ClosingStreamingResponse(StreamingResponse):
             await self.body_iterator.aclose()
 
 
+class _AuthRateLimitMiddleware:
+    """Pure ASGI middleware: blocks repeated proxy key brute-force attempts per client IP."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        method = scope.get("method", "GET")
+        if method == "OPTIONS" or not (path.startswith("/ai/") or path.startswith("/user/") or path.startswith("/proxy/")):
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope)
+        ip = client_ip(request)
+        retry = auth_limiter.is_blocked(ip)
+        if retry > 0:
+            resp = JSONResponse(
+                {"statusCode": 429, "message": f"鉴权失败次数过多，请 {retry} 秒后再试", "source": "proxy"},
+                status_code=429,
+                headers={"Retry-After": str(retry)},
+            )
+            await resp(scope, receive, send)
+            return
+
+        async def send_checked(message):
+            if message["type"] == "http.response.start" and message.get("status") == 401:
+                if control.identity(bearer(request)) is None:
+                    if auth_limiter.record_failure(ip):
+                        log.event(evt="auth_rate_limit", ip=ip, method=method, path=path)
+            await send(message)
+
+        await self.app(scope, receive, send_checked)
+
+
 queue = GenQueue()
 control = ControlStore(os.environ.get('CONTROL_FILE', '/app/data/control.json'), config.NAI_TOKEN, config.PROXY_KEYS)
+auth_limiter = AuthRateLimiter()
+usage_tracker = UsageTracker(os.environ.get('USAGE_FILE') or Path(control.path).parent / 'usage.json')
 client: httpx.AsyncClient
 tag_dict = TagDict(DICT_FILE)
 user_data = UserData(os.environ.get('USER_DATA_DIR') or Path(control.path).parent / 'users')
@@ -104,11 +156,15 @@ async def lifespan(app: FastAPI):
     global client
     control.load()
     log.setup()
+    auth_limiter.reset()
+    if not os.environ.get('USAGE_FILE'):
+        usage_tracker.path = Path(control.path).parent / 'usage.json'
+    usage_tracker.load_or_seed(config.LOG_DIR, control)
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(config.UPSTREAM_TIMEOUT, connect=15),
         follow_redirects=False,
     )
-    log.event(evt="startup", users=sorted(config.PROXY_KEYS.values()))
+    log.event(evt="startup", users=sorted(k['name'] for k in control.summary()['keys'] if k['enabled']))
     stop = asyncio.Event()
     updater = asyncio.create_task(keep_updated(tag_dict, stop))
     try:
@@ -117,13 +173,16 @@ async def lifespan(app: FastAPI):
         stop.set()
         updater.cancel()
         await client.aclose()
+        log.close()
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-# 有些第三方工具是网页版，需要 CORS；鉴权靠 key，所以 origin 放开没问题
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(_AuthRateLimitMiddleware)
+# 生图兼容接口放开 CORS 供第三方网页端使用，内部 /proxy/* 接口限制同源
+app.add_middleware(ScopedCORSMiddleware)
 app.include_router(create_router(control, lambda: client,
-                                lambda: {'busy': queue._lock.locked(), 'waiting': queue.waiting}))
+                                 lambda: {'busy': queue._lock.locked(), 'waiting': queue.waiting},
+                                 usage_tracker=usage_tracker))
 app.include_router(create_tag_router(control, tag_dict, lambda: client))
 app.include_router(create_userdata_router(control, user_data))
 app.include_router(create_gallery_router(control, gallery))
@@ -133,17 +192,13 @@ agent_store = AgentStore(os.environ.get('AGENT_FILE') or Path(control.path).pare
 app.include_router(create_agent_router(control, agent_store, Upstream(lambda: client), user_data))
 
 
-def _error(status: int, message: str) -> JSONResponse:
+def _error(status: int, message: str, **extra) -> JSONResponse:
     # 和 NAI 的错误格式保持一致，第三方工具能正常显示
-    return JSONResponse({"statusCode": status, "message": message}, status_code=status)
+    return JSONResponse({"statusCode": status, "message": message, **extra}, status_code=status)
 
 
 def _client_ip(request: Request) -> str:
-    # 服务只通过 Caddy 暴露，X-Forwarded-For 由 Caddy 写入，可信
-    xff = request.headers.get("x-forwarded-for", "")
-    if xff:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else "-"
+    return client_ip(request)
 
 
 def _authenticate(request: Request) -> str | None:
@@ -151,21 +206,69 @@ def _authenticate(request: Request) -> str | None:
     return identity['name'] if identity else None
 
 
-def _summarize(body: bytes, content_type: str) -> dict:
-    """从生图请求里抽出关键参数写日志，不记录图片 base64。"""
+def _extract_prompt_fields(data: dict, params: dict) -> tuple[str, str, list[str]]:
+    pos = ""
+    if isinstance(data.get("input"), str):
+        pos = data["input"]
+    elif isinstance(data.get("prompt"), str):
+        pos = data["prompt"]
+
+    neg = ""
+    for candidate in (
+        params.get("uc"),
+        params.get("negative_prompt"),
+        ((params.get("v4_negative_prompt") or {}).get("caption") or {}).get("base_caption")
+        if isinstance(params.get("v4_negative_prompt"), dict) else None,
+    ):
+        if isinstance(candidate, str) and candidate:
+            neg = candidate
+            break
+
+    chars: list[str] = []
+    v4p = params.get("v4_prompt")
+    if isinstance(v4p, dict):
+        cap = v4p.get("caption")
+        if isinstance(cap, dict) and isinstance(cap.get("char_captions"), list):
+            for cc in cap["char_captions"]:
+                if isinstance(cc, dict) and isinstance(cc.get("char_caption"), str) and cc["char_caption"].strip():
+                    chars.append(cc["char_caption"].strip())
+    if not chars and isinstance(params.get("characterPrompts"), list):
+        for cp in params["characterPrompts"]:
+            if isinstance(cp, dict) and cp.get("enabled", True) and isinstance(cp.get("prompt"), str) and cp["prompt"].strip():
+                chars.append(cp["prompt"].strip())
+
+    return pos, neg, chars
+
+
+def _summarize(
+    path: str,
+    body: bytes,
+    content_type: str,
+    *,
+    log_prompt: bool | None = None,
+    user_hid_prompt: bool = False,
+    subscription: dict | None = None,
+) -> tuple[dict, dict | None, dict]:
+    """从生图请求里抽出关键参数写日志，不记录图片 base64；按隐私设置决定是否记录提示词。"""
+    if log_prompt is None:
+        log_prompt = control.log_prompt_enabled if control._data is not None else config.LOG_PROMPT
+    empty_cost = {"images": 0, "anlas": 0, "v5_quota": 0, "v5_images": 0, "is_v5": False}
     if "json" not in content_type or not body:
-        return {}
+        if path in billing.BILLABLE_PATHS:
+            cost = billing.estimate_request_cost(path, None, subscription)
+            return {k: cost[k] for k in ("anlas", "v5_quota", "v5_images")}, None, cost
+        return {}, None, empty_cost
     try:
         data = json.loads(body)
     except ValueError:
-        return {}
+        return {}, None, empty_cost
     if not isinstance(data, dict):
-        return {}
+        return {}, None, empty_cost
     params = data.get("parameters")
     if not isinstance(params, dict):
         params = {}
 
-    info = {}
+    info: dict = {}
     for k in ("model", "action", "req_type"):
         if data.get(k) is not None:
             info[k] = data[k]
@@ -173,14 +276,30 @@ def _summarize(body: bytes, content_type: str) -> dict:
         v = params.get(k, data.get(k))
         if isinstance(v, (int, float, str)):
             info[k] = v
-    if config.LOG_PROMPT:
-        prompt = data.get("input")
-        if isinstance(prompt, str):
-            info["prompt"] = prompt[: config.LOG_PROMPT_MAX]
-        negative = params.get("negative_prompt")
-        if isinstance(negative, str) and negative:
-            info["negative"] = negative[: config.LOG_PROMPT_MAX]
-    return info
+    if isinstance(params.get("director_reference_images"), list) and params["director_reference_images"]:
+        info["char_refs"] = len(params["director_reference_images"])
+    if isinstance(params.get("reference_image_multiple"), list) and params["reference_image_multiple"]:
+        info["vibes"] = len(params["reference_image_multiple"])
+
+    cost = billing.estimate_request_cost(path, data, subscription) if path in billing.BILLABLE_PATHS else empty_cost
+    if path in billing.BILLABLE_PATHS:
+        info["anlas"] = cost["anlas"]
+        info["v5_quota"] = cost["v5_quota"]
+        info["v5_images"] = cost["v5_images"]
+
+    pos, neg, chars = _extract_prompt_fields(data, params)
+    has_prompt = bool(pos or neg or chars)
+    if log_prompt:
+        if pos:
+            info["prompt"] = pos[: config.LOG_PROMPT_MAX]
+        if neg:
+            info["negative"] = neg[: config.LOG_PROMPT_MAX]
+        if chars:
+            info["char_prompts"] = " | ".join(chars)[: config.LOG_PROMPT_MAX]
+    elif user_hid_prompt and has_prompt:
+        info["prompt_hidden"] = True
+
+    return info, data, cost
 
 
 @app.get("/healthz")
@@ -190,14 +309,52 @@ async def healthz():
 
 @app.get("/proxy/me")
 async def me(request: Request):
-    """前端用来校验 key、显示排队状态，不会请求 NAI。"""
-    user = _authenticate(request)
-    if user is None:
+    """前端用来校验 key、显示排队状态与个人配额/隐私偏好，不会请求 NAI。"""
+    identity = control.identity(bearer(request))
+    if identity is None:
         return _error(401, "Invalid proxy key")
-    identity = control.identity(bearer(request)) or {}
     # id 不随改名、换 key 变化，网页端用它区分各人的本地历史
-    return {"user": user, "id": identity.get('id'), "is_admin": bool(identity.get('owner')),
-            "queue": {"busy": queue._lock.locked(), "waiting": queue.waiting}}
+    return JSONResponse(
+        {
+            "user": identity['name'],
+            "id": identity['id'],
+            "is_admin": bool(identity['owner']),
+            "queue": {"busy": queue._lock.locked(), "waiting": queue.waiting},
+            "preferences": {"no_log_prompt": bool(identity.get("no_log_prompt", False))},
+            "log_prompt_server": control.log_prompt_enabled,
+            "quota": {
+                "limits": identity.get("limits"),
+                "usage": usage_tracker.snapshot(identity["id"]),
+            },
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.patch("/proxy/me/preferences")
+async def update_me_preferences(request: Request):
+    """允许用户修改自己的隐私偏好（如提示词不记录到日志）。"""
+    identity = control.identity(bearer(request))
+    if identity is None:
+        return _error(401, "Invalid proxy key")
+    try:
+        raw = await read_body_limited(request, 4096)
+    except BodyTooLargeError:
+        return _error(413, "Request body too large")
+    except BadContentLengthError:
+        return _error(400, "Invalid Content-Length header")
+    try:
+        values = json.loads(raw or b"{}")
+    except ValueError:
+        return _error(400, "Invalid JSON")
+    if not isinstance(values, dict) or set(values) - {"no_log_prompt"} or "no_log_prompt" not in values:
+        return _error(400, "请求格式不对")
+    try:
+        prefs = control.set_user_preferences(identity["id"], no_log_prompt=values["no_log_prompt"])
+    except ValueError as exc:
+        return _error(400, str(exc))
+    log.event(evt="user_pref", user=identity["name"], uid=identity["id"], **prefs)
+    return JSONResponse({"ok": True, "preferences": prefs}, headers={"Cache-Control": "no-store"})
 
 
 # 自带的网页前端；必须注册在下面的通配路由之前。
@@ -226,7 +383,7 @@ UI_COOKIE = "nai_ui"
 async def index(request: Request):
     # 新版（分页面）是默认；Cookie nai_ui=classic 时给旧版单页界面，两边页面里都有切换按钮
     name = "index.html" if request.cookies.get(UI_COOKIE) == "classic" else "studio.html"
-    return _page(name, {"Cache-Control": "no-cache", "Vary": "Cookie"})
+    return _page(name, {"Cache-Control": "no-cache", "Vary": "Cookie", **MAIN_SECURITY_HEADERS})
 
 
 @app.get("/static/v/{ver}/{name:path}", include_in_schema=False)
@@ -238,7 +395,7 @@ async def versioned_static(ver: str, name: str):
     path = (WEB_DIR / name).resolve()
     if not path.is_relative_to(WEB_DIR) or not path.is_file():
         return _error(404, "Not found")
-    return FileResponse(path, headers={"Cache-Control": "public, max-age=31536000, immutable"})
+    return FileResponse(path, headers={"Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff"})
 
 
 class _RevalidatedStatic(StaticFiles):
@@ -247,6 +404,7 @@ class _RevalidatedStatic(StaticFiles):
     async def get_response(self, path, scope):
         response = await super().get_response(path, scope)
         response.headers["Cache-Control"] = "no-cache"
+        response.headers["X-Content-Type-Options"] = "nosniff"
         return response
 
 
@@ -255,9 +413,7 @@ app.mount("/static", _RevalidatedStatic(directory=WEB_DIR), name="static")
 
 @app.get('/manage', include_in_schema=False)
 async def manage_page():
-    return _page('manage.html', {'Cache-Control': 'no-store',
-        'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer',
-        'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"})
+    return _page('manage.html', MANAGE_SECURITY_HEADERS)
 
 
 @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
@@ -275,17 +431,55 @@ async def proxy(request: Request, full_path: str):
 
     upstream = ROUTES.get((method, path))
     if upstream is None:
-        log.event(evt="blocked", user=user, ip=ip, method=method, path=path)
+        log.event(evt="blocked", user=user, uid=identity['id'], ip=ip, method=method, path=path)
         return _error(403, f"{method} {path} is not allowed through this proxy")
 
-    if int(request.headers.get("content-length") or 0) > MAX_BODY:
+    try:
+        body = await read_body_limited(request, MAX_BODY)
+    except BodyTooLargeError:
         return _error(413, "Request body too large")
-    body = await request.body()
-    if len(body) > MAX_BODY:
-        return _error(413, "Request body too large")
+    except BadContentLengthError:
+        return _error(400, "Invalid Content-Length header")
 
     content_type = request.headers.get("content-type", "")
-    base = dict(user=user, ip=ip, method=method, path=path, **_summarize(body, content_type))
+    user_hid_prompt = bool(identity.get("no_log_prompt", False))
+    should_log_prompt = control.log_prompt_enabled and not user_hid_prompt
+    sub_snapshot = control.summary().get("subscription")
+    summary_info, _parsed, cost = _summarize(
+        path,
+        body,
+        content_type,
+        log_prompt=should_log_prompt,
+        user_hid_prompt=user_hid_prompt,
+        subscription=sub_snapshot,
+    )
+    base = dict(user=user, uid=identity['id'], ip=ip, method=method, path=path, **summary_info)
+
+    finish_quota = lambda _ok: None
+    if method == "POST" and path in billing.BILLABLE_PATHS:
+        allowed, violation, finish_quota = usage_tracker.reserve(
+            identity["id"],
+            user,
+            identity.get("limits"),
+            cost,
+            is_owner=bool(identity.get("owner")),
+        )
+        if not allowed:
+            v = violation
+            msg = f"已达到{v['period_label']}{v['metric_label']}上限（已用 {v['used']}/{v['limit']} {v['unit']}，本次预计需要 {v['need']} {v['unit']}）"
+            log.event(
+                evt="quota_exceeded",
+                user=user,
+                uid=identity["id"],
+                ip=ip,
+                path=path,
+                period=v["period"],
+                metric=v["metric"],
+                used=v["used"],
+                limit=v["limit"],
+                need=v["need"],
+            )
+            return _error(429, msg, source="proxy", quota=v)
 
     # 不转发客户端的任何原始请求头（IP、UA、Cookie 等），全部重新构造
     headers = {
@@ -306,8 +500,12 @@ async def proxy(request: Request, full_path: str):
         try:
             wait = await queue.acquire()
         except asyncio.TimeoutError:
+            finish_quota(False)
             log.event(evt="queue_timeout", ahead=ahead, **base)
             return _error(503, "Proxy queue timeout, another generation is still running")
+        except BaseException:
+            finish_quota(False)
+            raise
         held = True
         base["ahead"] = ahead
 
@@ -320,8 +518,10 @@ async def proxy(request: Request, full_path: str):
     current = control.identity(bearer(request))
     if current is None or current['id'] != identity['id']:
         release()
+        finish_quota(False)
         return _error(401, 'Invalid proxy key')
-    headers['Authorization'] = 'Bearer ' + control.upstream_token
+    up_token = control.upstream_token
+    headers['Authorization'] = 'Bearer ' + up_token
 
     url = upstream + path + (f"?{request.url.query}" if request.url.query else "")
     try:
@@ -329,10 +529,18 @@ async def proxy(request: Request, full_path: str):
         resp = await client.send(req, stream=True)
     except httpx.HTTPError as e:
         release()
-        log.event(evt="upstream_error", wait=round(wait, 2), dur=round(time.monotonic() - t0, 2), error=repr(e), **base)
+        finish_quota(False)
+        log.event(
+            evt="upstream_error",
+            wait=round(wait, 2),
+            dur=round(time.monotonic() - t0, 2),
+            error=redact_secrets(repr(e), [up_token]),
+            **base,
+        )
         return _error(502, f"Upstream error: {type(e).__name__}")
     except BaseException:
         release()
+        finish_quota(False)
         raise
 
     out_headers = {k: v for k, v in resp.headers.items() if k.lower() in PASS_RESPONSE_HEADERS}
@@ -347,27 +555,41 @@ async def proxy(request: Request, full_path: str):
         finally:
             await resp.aclose()
             release()
+            finish_quota(False)
+        err_text = redact_secrets(content[:300].decode("utf-8", "replace"), [up_token])
         log.event(
             evt="request", status=resp.status_code, wait=round(wait, 2),
-            dur=round(time.monotonic() - t0, 2), error=content[:300].decode("utf-8", "replace"), **base,
+            dur=round(time.monotonic() - t0, 2), error=err_text, **base,
         )
         return Response(content, status_code=resp.status_code, headers=out_headers)
+
+    sniff_sub = method == "GET" and path == "/user/subscription" and resp.status_code == 200
 
     async def body_iter():
         sent = 0
         done = False
         error = None
+        sub_buf = bytearray() if sniff_sub else None
         try:
             async for chunk in resp.aiter_bytes():
                 sent += len(chunk)
+                if sub_buf is not None and len(sub_buf) + len(chunk) <= 65536:
+                    sub_buf.extend(chunk)
                 yield chunk
             done = True
+            if sub_buf:
+                try:
+                    sub_json = json.loads(sub_buf)
+                    control.cache_subscription(sub_json)
+                except ValueError:
+                    pass
         except httpx.HTTPError as e:
-            error = repr(e)
+            error = redact_secrets(repr(e), [up_token])
             raise
         finally:
             await resp.aclose()
             release()
+            finish_quota(done and error is None and resp.status_code == 200)
             extra = {}
             if error:
                 extra["error"] = error

@@ -35,6 +35,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 
 from . import logger as log
 from .management import bearer
+from .security import BadContentLengthError, BodyTooLargeError, read_body_limited, redact_secrets
 try:
     from . import unlock
 except ImportError:
@@ -54,6 +55,9 @@ except ImportError:
         @staticmethod
         def build_oai_record_messages(system, out, *_a, **_kw):
             return ([{'role': 'system', 'content': system}] if system else []) + list(out)
+        @staticmethod
+        def clean_oai_stream_text(text, *_a, **_kw):
+            return text, []
     unlock = _NoopUnlock()
 
 PRESETS = {
@@ -244,14 +248,35 @@ def _public_host(host):
 
 
 async def _resolve_public(url):
-    host, port = urlsplit(url).hostname, urlsplit(url).port or 443
+    u = urlsplit(url)
+    host, port = u.hostname, u.port or (443 if u.scheme == 'https' else 80)
     try:
         infos = await asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
     except OSError:
         raise Bad(502, f'解析不了 {host}')
+    first_ip = None
     for info in infos:
-        if not ipaddress.ip_address(info[4][0].split('%')[0]).is_global:
+        ip_str = info[4][0].split('%')[0]
+        if not ipaddress.ip_address(ip_str).is_global:
             raise Bad(400, 'API 地址不能指向内网')
+        if first_ip is None:
+            first_ip = ip_str
+    return first_ip
+
+
+def _pin_url_if_needed(client, url: str, headers: dict, pinned_ip: str | None) -> tuple[str, dict, dict]:
+    """Pin DNS-validated IP on real HTTP transports to prevent DNS rebinding while preserving TLS SNI."""
+    if not pinned_ip or not isinstance(getattr(client, '_transport', None), httpx.AsyncHTTPTransport):
+        return url, headers, {}
+    u = urlsplit(url)
+    if not u.hostname:
+        return url, headers, {}
+    ip_host = f'[{pinned_ip}]' if ':' in pinned_ip else pinned_ip
+    netloc = f'{ip_host}:{u.port}' if u.port else ip_host
+    pinned_url = u._replace(netloc=netloc).geturl()
+    new_headers = {**headers, 'Host': u.netloc}
+    extensions = {'sni_hostname': u.hostname} if u.scheme == 'https' else {}
+    return pinned_url, new_headers, extensions
 
 
 def _service_account(raw):
@@ -388,10 +413,11 @@ class Upstream:
 
     async def _guard(self, c):
         if c['preset'] == 'openai' and not c.get('trusted'):
-            await _resolve_public(c['base_url'])
+            return await _resolve_public(c['base_url'])
+        return None
 
     async def models(self, c):
-        await self._guard(c)
+        pinned_ip = await self._guard(c)
         client = self.get_client()
         if c['preset'] == 'vertex':
             fallback = {'items': PRESETS['vertex']['models'], 'fallback': True}
@@ -403,7 +429,7 @@ class Upstream:
                     host = 'aiplatform.googleapis.com' if loc == 'global' else f'{loc}-aiplatform.googleapis.com'
                     url = f'https://{host}/v1beta1/publishers/google/models'
                     headers = {'Authorization': 'Bearer ' + await self._sa_token(c), 'x-goog-user-project': c['project']}
-                r = await client.get(url, params={'pageSize': 300}, headers=headers, timeout=20)
+                r = await client.get(url, params={'pageSize': 300}, headers=headers, timeout=20, follow_redirects=False)
                 if r.status_code != 200:
                     return fallback
                 names = sorted({m['name'].rsplit('/', 1)[-1] for m in r.json().get('publisherModels', [])
@@ -412,9 +438,12 @@ class Upstream:
             except (httpx.HTTPError, ValueError, KeyError, TypeError):
                 return fallback
         try:
-            r = await client.get(c['base_url'] + '/models', headers={'Authorization': 'Bearer ' + c['key']}, timeout=20)
+            url, hdrs, exts = _pin_url_if_needed(client, c['base_url'] + '/models', {'Authorization': 'Bearer ' + c['key']}, pinned_ip)
+            r = await client.get(url, headers=hdrs, extensions=exts or None, timeout=20, follow_redirects=False)
         except httpx.HTTPError as e:
             raise Bad(502, f'连不上 {urlsplit(c["base_url"]).hostname}：{type(e).__name__}')
+        if 300 <= r.status_code < 400:
+            raise Bad(400, 'API 地址返回了跳转响应，请直接填写最终地址')
         if r.status_code != 200:
             raise _map_status(r.status_code, r.content, c)
         try:
@@ -425,7 +454,7 @@ class Upstream:
 
     async def open_stream(self, c, model, system, messages, tools, effort='', unlock_on=False, user_name='me', is_owner=True):
         """开始一次对话；返回 (httpx 响应, 解析器)。出错直接抛 Bad"""
-        await self._guard(c)
+        pinned_ip = await self._guard(c)
         if c['preset'] == 'vertex':
             url, headers = await self._vertex(c, model, 'streamGenerateContent')
             url += '?alt=sse'
@@ -441,12 +470,17 @@ class Upstream:
             parse = OpenAIStream()
         headers['Accept'] = 'text/event-stream'
         client = self.get_client()
+        url, headers, exts = _pin_url_if_needed(client, url, {**headers, 'User-Agent': 'nai-relay/1.0'}, pinned_ip)
         try:
-            req = client.build_request('POST', url, json=body, headers={**headers, 'User-Agent': 'nai-relay/1.0'},
+            req = client.build_request('POST', url, json=body, headers=headers,
+                                       extensions=exts or None,
                                        timeout=httpx.Timeout(600.0, connect=20.0))
-            resp = await client.send(req, stream=True)
+            resp = await client.send(req, stream=True, follow_redirects=False)
         except httpx.HTTPError as e:
             raise Bad(502, f'连不上大模型服务：{type(e).__name__}')
+        if 300 <= resp.status_code < 400:
+            await resp.aclose()
+            raise Bad(400, 'API 地址返回了跳转响应，请直接填写最终地址')
         if resp.status_code >= 400:
             try:
                 content = await resp.aread()
@@ -470,10 +504,7 @@ def _upstream_message(content):
 
 
 def _map_status(status, content, c):
-    msg = _upstream_message(content)
-    for secret in (c.get('key') or '', ):
-        if len(secret) >= 8:
-            msg = msg.replace(secret, '***')
+    msg = redact_secrets(_upstream_message(content), [c.get('key') or ''])
     if status in (401, 403):
         return Bad(502, f'大模型服务拒绝了这个 key（{status}）：{msg}')
     if status == 402:
@@ -912,9 +943,12 @@ def create_agent_router(store, agents: AgentStore, upstream: Upstream, userdata=
         return ident
 
     async def body(request, limit=64 << 10):
-        raw = await request.body()
-        if len(raw) > limit:
-            raise Bad(413, '请求太大')
+        try:
+            raw = await read_body_limited(request, limit)
+        except BodyTooLargeError:
+            raise Bad(413, '这段对话太大了（图片太多），开个新对话吧' if limit >= MAX_BODY else '请求太大') from None
+        except BadContentLengthError:
+            raise Bad(400, '请求格式不对') from None
         try:
             return json.loads(raw or b'{}')
         except ValueError:

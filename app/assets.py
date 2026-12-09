@@ -24,6 +24,7 @@ from starlette.responses import FileResponse, JSONResponse
 
 from .gallery import Gallery, GalleryError, image_type, _clean_str, _clean_int, MAX_IMAGE, MAX_THUMB, ID_RE
 from .management import bearer
+from .security import BadContentLengthError, BodyTooLargeError, read_body_limited
 
 MAX_META = 32 << 20  # 导入时编码放在 meta 里
 MAX_ENCODING = 8 << 20
@@ -278,11 +279,14 @@ def create_assets_router(store, assets: Assets):
 
     async def json_body(request: Request):
         try:
-            body = json.loads(await request.body())
+            raw = await read_body_limited(request, 256 << 10)
+            body = json.loads(raw)
             if not isinstance(body, dict):
                 raise ValueError
             return body
-        except ValueError:
+        except BodyTooLargeError:
+            raise GalleryError(413, '请求太大') from None
+        except (ValueError, BadContentLengthError):
             raise GalleryError(400, '请求格式不对') from None
 
     async def run(request: Request, fn):
@@ -299,7 +303,8 @@ def create_assets_router(store, assets: Assets):
             raise GalleryError(404, '文件不存在')
         return FileResponse(path, media_type=media_type, headers={
             'Cache-Control': 'private, max-age=31536000, immutable' if immutable else 'private, no-cache',
-            'Vary': 'Authorization'})
+            'Vary': 'Authorization',
+            'X-Content-Type-Options': 'nosniff'})
 
     @router.get('')
     async def listing(request: Request):
@@ -310,9 +315,13 @@ def create_assets_router(store, assets: Assets):
     @router.post('/items')
     async def upload(request: Request):
         async def go(uid):
-            if int(request.headers.get('content-length') or 0) > MAX_IMAGE + MAX_THUMB + MAX_META + 8:
-                raise GalleryError(413, '文件太大了')
-            meta, thumb, image = parse_upload(await request.body())
+            try:
+                raw = await read_body_limited(request, MAX_IMAGE + MAX_THUMB + MAX_META + 8)
+            except BodyTooLargeError:
+                raise GalleryError(413, '文件太大了') from None
+            except BadContentLengthError:
+                raise GalleryError(400, '请求格式不对') from None
+            meta, thumb, image = parse_upload(raw)
             item, existed, summary = assets.add(uid, meta, thumb, image)
             return {'item': item, 'existed': existed, **summary}
         return await run(request, go)
@@ -340,9 +349,13 @@ def create_assets_router(store, assets: Assets):
     @router.put('/items/{item_id}/encoding')
     async def put_encoding(item_id: str, request: Request, model: str = '', info: str = ''):
         async def go(uid):
-            if int(request.headers.get('content-length') or 0) > MAX_ENCODING:
-                raise GalleryError(413, '编码太大了')
-            item, summary = assets.put_encoding(uid, item_id, model, info, await request.body())
+            try:
+                raw = await read_body_limited(request, MAX_ENCODING)
+            except BodyTooLargeError:
+                raise GalleryError(413, '编码太大了') from None
+            except BadContentLengthError:
+                raise GalleryError(400, '请求格式不对') from None
+            item, summary = assets.put_encoding(uid, item_id, model, info, raw)
             return {'item': item, **summary}
         return await run(request, go)
 

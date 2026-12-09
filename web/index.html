@@ -49,6 +49,7 @@
         <span class="avatar" id="user-avatar"></span>
         <span id="user-name"></span>
         <a id="manage-link" href="/manage" hidden>管理</a>
+        <button class="icon-btn" id="settings-open" type="button" title="个人设置、配额与日志隐私"></button>
         <button class="icon-btn" id="logout" title="退出登录"></button>
       </div>
     </div>
@@ -153,6 +154,10 @@
           <label class="switch-row">
             <span><b>流式生图（实时预览）</b><small>开启：边画边看去噪过程；关闭：使用传统整图生成</small></span>
             <input type="checkbox" class="switch" data-key="streamPreview">
+          </label>
+          <label class="switch-row" id="privacy-prompt-row">
+            <span><b>提示词不记录到日志</b><small>开启后服务端日志仅记录尺寸、步数、消耗等参数，不记任何提示词</small></span>
+            <input type="checkbox" class="switch" id="no-log-prompt">
           </label>
         </section>
       </div>

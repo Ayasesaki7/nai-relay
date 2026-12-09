@@ -480,6 +480,7 @@ function buildStatic() {
   $('#sampler').append(...N.SAMPLERS.map(([v, l]) => h('option', { value: v }, l)));
   $('#noise-schedule').append(...N.NOISE_SCHEDULES.map((v) => h('option', { value: v }, v)));
   $('#logout').append(icon('logout'));
+  if ($('#settings-open') && !$('#settings-open .st-ic')) $('#settings-open').append(icon('sliders', 15));
   $('#seed-dice').append(icon('dice'));
   $('#seed-clear').append(icon('x', 14));
   $('#hist-clear').append(icon('trash', 15));
@@ -647,6 +648,8 @@ function bindControls() {
     renderHistory();
   });
   $('#logout').addEventListener('click', () => logout());
+  $('#settings-open')?.addEventListener('click', openSettingsModal);
+  $('#no-log-prompt')?.addEventListener('change', (e) => setNoLogPrompt(e.target.checked, e.target));
   $('#hist-clear').addEventListener('click', clearHistory);
   $('#hist-select').addEventListener('click', () => setSelecting(!app.select));
   $('#view-img').addEventListener('click', () => $('#viewer').classList.toggle('zoom'));
@@ -2973,8 +2976,127 @@ function resetUserView() {
   Object.assign(S, defaults());
   renderAll();
   for (const id of ['#user-name', '#user-avatar']) $(id).textContent = '';
+  if ($('#no-log-prompt')) $('#no-log-prompt').checked = false;
   shell?.stop();
   $('#manage-link').hidden = true;
+}
+
+function syncPrivacyControls() {
+  const chk = $('#no-log-prompt');
+  if (chk) chk.checked = !!app.user?.noLogPrompt;
+  const modalChk = $('#modal-no-log-prompt');
+  if (modalChk) modalChk.checked = !!app.user?.noLogPrompt;
+}
+
+async function setNoLogPrompt(on, sourceChk = null) {
+  if (!app.user) return;
+  const prev = !!app.user.noLogPrompt;
+  try {
+    const res = await api.mePreferences({ no_log_prompt: !!on });
+    app.user.noLogPrompt = !!res.preferences?.no_log_prompt;
+    syncPrivacyControls();
+    toast(app.user.noLogPrompt ? '已开启：你的提示词将不会记录到服务端日志' : '已关闭：按服务端日志策略记录提示词', 'ok', 2800);
+  } catch (e) {
+    app.user.noLogPrompt = prev;
+    if (sourceChk) sourceChk.checked = prev;
+    syncPrivacyControls();
+    toast(e.message || '保存设置失败', 'error');
+  }
+}
+
+async function openSettingsModal() {
+  if (!app.user) return;
+  let meData = null;
+  try {
+    meData = await api.me();
+    app.user.noLogPrompt = !!meData.preferences?.no_log_prompt;
+    app.user.logPromptServer = !!meData.log_prompt_server;
+    app.user.quota = meData.quota || null;
+    syncPrivacyControls();
+  } catch (e) {
+    toast(e.message || '读取个人设置失败', 'error');
+  }
+
+  const quota = meData?.quota || app.user.quota || {};
+  const usage = quota.usage || {};
+  const limits = quota.limits || {};
+  const isAdmin = !!app.user.admin;
+
+  const periods = [
+    ['daily', '今日用量'],
+    ['monthly', '本月用量'],
+    ['total', '累计用量'],
+  ];
+  const metrics = [
+    ['images', '生图张数', '张'],
+    ['anlas', '估算 Anlas', '点'],
+    ['v5_quota', 'V5 额度', '张'],
+  ];
+
+  const quotaCards = periods.map(([pk, plabel]) => {
+    const u = usage[pk] || {};
+    const lim = limits[pk] || {};
+    return h('div', { class: 'set-q-card' },
+      h('div', { class: 'set-q-title' }, plabel),
+      ...metrics.map(([mk, mlabel, unit]) => {
+        const usedVal = Number(u[mk] || 0);
+        const limitVal = isAdmin ? 0 : Number(lim[mk] || 0);
+        const pct = limitVal > 0 ? Math.min(100, Math.round((usedVal / limitVal) * 100)) : 0;
+        const valText = limitVal > 0 ? `${usedVal.toLocaleString()} / ${limitVal.toLocaleString()} ${unit}` : `${usedVal.toLocaleString()} ${unit}`;
+        return h('div', { class: 'set-q-row' },
+          h('div', { class: 'set-q-line' },
+            h('span', {}, mlabel),
+            h('span', { class: `mono${limitVal > 0 && usedVal >= limitVal ? ' bad' : ''}` }, valText),
+          ),
+          limitVal > 0
+            ? h('div', { class: 'set-q-bar' }, h('i', { class: usedVal >= limitVal ? 'bad' : pct >= 85 ? 'warn' : '', style: { width: `${pct}%` } }))
+            : h('div', { class: 'set-q-unlim' }, isAdmin ? '管理员无上限' : '未设上限'),
+        );
+      }),
+    );
+  });
+
+  const modalChk = h('input', {
+    id: 'modal-no-log-prompt',
+    type: 'checkbox',
+    class: 'switch',
+    checked: !!app.user.noLogPrompt,
+    onchange: (e) => setNoLogPrompt(e.target.checked, e.target),
+  });
+
+  const serverNote = app.user.logPromptServer
+    ? '当前管理员已开启服务端提示词日志；开启此开关后，服务端将自动跳过记录你的提示词。'
+    : '当前管理员未开启服务端提示词日志；你也可以预先勾选此开关，即使日后服务端开启也不会记录你的提示词。';
+
+  const close = openModal({
+    title: '个人设置与配额',
+    cls: 'settings-modal',
+    body: [
+      h('div', { class: 'set-user' },
+        h('span', { class: 'avatar' }, app.user.name.slice(0, 1)),
+        h('div', {},
+          h('b', {}, app.user.name),
+          h('small', { class: 'muted' }, isAdmin ? '管理员 · 不受用量限额拦截' : '普通用户'),
+        ),
+      ),
+      h('div', { class: 'set-sec' },
+        h('h3', {}, '日志隐私'),
+        h('label', { class: 'switch-row set-priv-row' },
+          h('span', {},
+            h('b', {}, '提示词不记录到日志'),
+            h('small', {}, '仅屏蔽正面、负面、角色及导演工具提示词文本；模型、尺寸、步数、Anlas 消耗等参数仍正常记录。设置保存在服务器，换设备或使用第三方工具同样生效。'),
+          ),
+          modalChk,
+        ),
+        h('div', { class: 'hint', style: { marginTop: '6px' } }, serverNote),
+      ),
+      h('div', { class: 'set-sec' },
+        h('h3', {}, '我的用量与限额'),
+        h('div', { class: 'set-q-grid' }, ...quotaCards),
+      ),
+    ],
+    foot: [h('button', { class: 'btn primary', type: 'button', onclick: () => close() }, '完成')],
+  });
 }
 
 async function enter() {
@@ -2983,7 +3105,15 @@ async function enter() {
   const nextId = me.id || me.user;
   const switchedUser = !!(app.user && app.user.id !== nextId);
   if (switchedUser) resetUserView();
-  app.user = { id: nextId, name: me.user, admin: !!me.is_admin };
+  app.user = {
+    id: nextId,
+    name: me.user,
+    admin: !!me.is_admin,
+    noLogPrompt: !!me.preferences?.no_log_prompt,
+    logPromptServer: !!me.log_prompt_server,
+    quota: me.quota || null,
+  };
+  syncPrivacyControls();
   loadUserState();
   library.load();
   gallery.load();

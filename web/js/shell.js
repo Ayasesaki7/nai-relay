@@ -18,7 +18,7 @@ const PAGES = {
   assets: { title: '素材', icon: 'layers', sub: '常用的角色参考、氛围参考图' },
   library: { title: '词库', icon: 'book', sub: '收藏的词、固定词、提示词快照' },
 };
-const RAIL_ICONS = { ...Object.fromEntries(Object.entries(PAGES).map(([k, v]) => [k, v.icon])), manage: 'shield', switch: 'swap' };
+const RAIL_ICONS = { ...Object.fromEntries(Object.entries(PAGES).map(([k, v]) => [k, v.icon])), manage: 'shield', settings: 'sliders', switch: 'swap' };
 const WORK = new Set(['create', 'agent']);
 const PAGE_STORAGE = 'nai-studio:page';
 const TAB_STORAGE = 'nai-studio:tab';
