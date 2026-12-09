@@ -8,40 +8,71 @@
   <style>
     body{overflow:auto;height:auto;min-height:100vh;background:radial-gradient(ellipse 80% 50% at 15% -10%,rgba(143,123,255,.12),transparent 60%),radial-gradient(ellipse 60% 40% at 85% 0%,rgba(233,139,216,.08),transparent 55%),var(--bg)}
     .topbar{gap:12px;flex-wrap:wrap;height:auto;min-height:58px;padding:14px 22px;backdrop-filter:blur(12px)}
-    a{color:var(--accent);text-decoration:none}main{max-width:1100px;margin:28px auto;padding:0 20px 36px}
+    a{color:var(--accent);text-decoration:none}main{max-width:1200px;margin:28px auto;padding:0 20px 36px}
     h1{font-size:24px;margin:0 0 8px}h2{font-size:17px;margin:0 0 12px}h3{font-size:14px;margin:14px 0 8px}
     .card{background:rgba(19,20,26,.92);border:1px solid var(--line);border-radius:var(--radius);padding:22px;margin:18px 0;box-shadow:0 8px 28px rgba(0,0,0,.22)}
     .card-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}.card-head h2{margin:0}.card-head .grow{flex:1}
     .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.row>label{flex:1;min-width:180px}label{display:block;margin:12px 0;color:var(--muted)}
-    input{display:block;width:100%;margin-top:7px;padding:11px;border:1px solid var(--line-2);border-radius:8px;background:var(--panel-2)}
+    input,select{display:block;width:100%;margin-top:7px;padding:10px 11px;border:1px solid var(--line-2);border-radius:8px;background:var(--panel-2)}
     button{border:1px solid var(--line-2);background:var(--panel-3);padding:9px 13px;border-radius:8px;cursor:pointer;transition:border-color .15s,background .15s,transform .12s}
     button:hover:not(:disabled){border-color:#3a3e50}button:active:not(:disabled){transform:scale(.98)}
     button.primary{background:var(--accent);color:#12101a;border-color:transparent;font-weight:600}
     button:disabled{opacity:.4;cursor:default}.danger{color:var(--danger)}.muted{line-height:1.8}.login-card{margin:50px auto;max-width:440px}
     #notice{padding:12px 16px;border:1px solid var(--line-2);border-radius:8px;background:var(--panel-2);white-space:pre-wrap}#notice.error{color:var(--danger)}
-    .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:11px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
-    th{color:var(--muted);font-weight:500}td .row{gap:6px}td button{font-size:12px;padding:7px 9px}code{font-family:var(--mono)}
+    .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+    th{color:var(--muted);font-weight:500;font-size:12.5px}td .row{gap:6px}td button{font-size:12px;padding:6px 9px}code{font-family:var(--mono)}
     .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin:12px 0 16px}
     .kpi{background:var(--panel-2);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
     .kpi small{display:block;color:var(--muted);font-size:12px;margin-bottom:4px}
-    .kpi b{font-size:21px;font-weight:700;letter-spacing:-.02em;font-family:var(--mono)}
+    .kpi b{font-size:20px;font-weight:700;letter-spacing:-.02em;font-family:var(--mono)}
     .kpi .sub{display:block;color:var(--faint);font-size:11.5px;margin-top:2px}
     .seg-win{display:inline-flex;background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:2px;gap:2px}
     .seg-win button{border:none;background:transparent;padding:5px 11px;font-size:12px;color:var(--muted);border-radius:6px}
     .seg-win button.on{background:var(--accent);color:#12101a;font-weight:600}
     .badge-ok{color:var(--ok);font-weight:600}.badge-warn{color:var(--warn)}.badge-bad{color:var(--danger)}
+    .pill{display:inline-block;padding:2px 7px;border-radius:999px;font-size:11px;background:var(--panel-2);border:1px solid var(--line-2);color:var(--muted);margin-left:6px;vertical-align:middle}
+    .pill.priv{color:var(--accent);border-color:rgba(165,148,255,.35);background:rgba(165,148,255,.1)}
+    .pill.warn{color:var(--warn);border-color:rgba(242,196,109,.35);background:rgba(242,196,109,.1)}
+    .pill.bad{color:var(--danger);border-color:rgba(255,107,129,.35);background:rgba(255,107,129,.1)}
+    .sub-box{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin:10px 0 14px}
+    .v5-meter{display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel-2);font-size:12px}
+    .v5-bar{width:84px;height:7px;border-radius:999px;background:var(--bg);overflow:hidden}
+    .v5-bar i{display:block;height:100%;background:var(--ok);border-radius:999px;transition:width .3s}
+    .v5-bar.low i{background:var(--danger)}
+    .q-cell{white-space:normal;min-width:190px;font-size:12px;line-height:1.55}
+    .q-cell .muted{line-height:1.45}
+    .switch-inline{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--panel-2);margin:8px 0 14px;cursor:pointer}
+    .switch-inline input{width:38px;margin:0;flex:none}
+    .switch-inline small{display:block;color:var(--faint);font-size:12px;margin-top:2px}
+    .log-filters{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0 12px}
+    .log-filters select,.log-filters input[type="search"]{width:auto;min-width:140px;margin:0;padding:7px 10px}
+    .log-filters input[type="search"]{flex:1;min-width:180px}
+    .log-chk{display:inline-flex;align-items:center;gap:6px;margin:0;color:var(--muted);font-size:12.5px;cursor:pointer}
+    .log-chk input{width:auto;margin:0}
+    .log-wrap{max-height:420px;overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+    .log-wrap table{font-size:12px}
+    .log-wrap td,.log-wrap th{padding:8px 9px}
+    .log-detail{white-space:normal;min-width:260px;max-width:460px;word-break:break-word;line-height:1.45}
+    .log-prompt{color:var(--faint);font-size:11.5px;margin-top:2px}
     details.err-box{margin-top:14px;border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:var(--panel-2)}
     details.err-box summary{cursor:pointer;color:var(--muted);font-size:12.5px}
     .err-list{margin:8px 0 0;padding:0;list-style:none;font-size:12px;font-family:var(--mono);display:flex;flex-direction:column;gap:6px}
     .err-list li{color:var(--muted);word-break:break-word}.err-list .t{color:var(--faint);margin-right:8px}.err-list .u{color:var(--text);margin-right:8px}
-    dialog{color:var(--text);background:var(--panel);border:1px solid var(--line-2);border-radius:12px;padding:24px;width:min(520px,90vw)}dialog::backdrop{background:#000b}
+    dialog{color:var(--text);background:var(--panel);border:1px solid var(--line-2);border-radius:12px;padding:24px;width:min(540px,92vw)}dialog::backdrop{background:#000b}
+    .q-tabs{display:flex;gap:6px;margin:10px 0 14px}
+    .q-tabs button{flex:1;padding:7px 10px;font-size:12.5px}
+    .q-tabs button.on{background:var(--accent);color:#12101a;border-color:transparent;font-weight:600}
+    .q-field{margin:10px 0}
+    .q-field-top{display:flex;justify-content:space-between;align-items:center;font-size:12.5px;color:var(--muted)}
+    .q-check{display:flex;align-items:center;gap:8px;margin:12px 0;color:var(--muted);font-size:12.5px;cursor:pointer}
+    .q-check input{width:auto;margin:0}
     @media(max-width:600px){main{padding:0 12px 24px}.card{padding:16px}.row>label{min-width:100%}}
   </style>
 </head>
 <body>
   <header class="topbar"><a class="brand" href="/">NAI Studio</a><div class="row"><a href="/">返回生图</a><span id="owner-name" class="muted"></span><button id="logout" hidden>退出管理</button></div></header>
   <main>
-    <h1>共享服务管理</h1><p class="muted">更换官方 PST、管理每位使用者的中转 Key、查看用量统计与图站配置。</p>
+    <h1>共享服务管理</h1><p class="muted">更换官方 PST、查看用量与点数/V5 额度消耗、设置自定义配额、审查日志与图站配置。</p>
     <p id="notice" role="status" hidden></p>
     <section id="auth" class="card login-card">
       <h2>管理员登录</h2><p class="muted">使用你的管理 Key。和生图页面使用的是同一套中转 Key。</p>
@@ -49,7 +80,11 @@
     </section>
     <div id="dashboard" hidden>
       <section class="card">
-        <h2>官方 NAI 账户</h2><p>已保存 PST：<code id="pst-mask"></code></p><p id="subscription" class="muted">尚未查询官方额度</p>
+        <h2>官方 NAI 账户</h2><p>已保存 PST：<code id="pst-mask"></code></p>
+        <div class="sub-box">
+          <span id="subscription" class="muted">尚未查询官方额度</span>
+          <div class="v5-meter" id="v5-meter" hidden><span class="muted">V5 Opus 额度</span><div class="v5-bar" id="v5-bar"><i id="v5-bar-fill"></i></div><b id="v5-pct" class="mono"></b></div>
+        </div>
         <button id="check">刷新官方额度</button>
         <form id="upstream"><label>新的官方 PST<input id="pst" type="password" autocomplete="off" placeholder="pst-…" required></label><button class="primary">验证并保存</button></form>
         <p class="muted">保存前由服务器验证 Token，验证失败会保留原配置。PST 不会回显；后续请求立即使用新 Token，已在生成的请求会正常完成。</p>
@@ -60,6 +95,7 @@
           <div class="seg-win" id="stats-win">
             <button type="button" data-win="today" class="on">今日</button>
             <button type="button" data-win="week">近 7 天</button>
+            <button type="button" data-win="month">本月</button>
             <button type="button" data-win="all">全部留存</button>
           </div>
           <span class="grow"></span>
@@ -67,14 +103,48 @@
           <button type="button" id="stats-refresh">刷新统计</button>
         </div>
         <div class="kpis" id="stats-kpis"></div>
-        <div class="scroll"><table><thead><tr><th>使用者</th><th>生图成功</th><th>估算张数</th><th>放大/工具</th><th>助手调用</th><th>失败率</th><th>平均耗时</th><th>最近活跃</th></tr></thead><tbody id="stats-users"></tbody></table></div>
+        <div class="scroll"><table><thead><tr><th>使用者</th><th>生图成功</th><th>产出张数</th><th>Anlas 消耗</th><th>V5 额度</th><th>放大/工具</th><th>助手调用</th><th>失败率</th><th>平均耗时</th><th>最近活跃</th></tr></thead><tbody id="stats-users"></tbody></table></div>
         <details class="err-box" id="stats-errs-wrap" hidden><summary id="stats-errs-sum">近期失败记录</summary><ul class="err-list" id="stats-errs"></ul></details>
       </section>
       <section class="card">
-        <h2>中转 Key</h2><p class="muted">每个人使用自己的 Key，共享同一个 NAI 账户和生成队列。新 Key 默认只有生图权限。</p>
+        <div class="card-head">
+          <h2>中转 Key 与配额限制</h2>
+          <span class="grow"></span>
+          <button type="button" id="default-quota-btn">默认限额设置</button>
+        </div>
+        <p class="muted">每个人使用自己的 Key，共享同一个 NAI 账户和生成队列。可按每日 / 每月 / 累计总计自定义生图张数、Anlas 点数、V5 额度上限（0 或留空为不限）。</p>
         <form id="create" class="row"><label>使用者名称<input id="new-name" maxlength="40" required placeholder="例如：朋友 A"></label><label>自定义 Key（可选）<input id="custom-key" type="password" autocomplete="off" minlength="10" maxlength="128" placeholder="留空自动生成"></label><button class="primary">创建 Key</button></form>
-        <div class="scroll"><table><thead><tr><th>名称</th><th>权限</th><th>状态</th><th>Key</th><th>操作</th></tr></thead><tbody id="keys"></tbody></table></div>
-        <p class="muted">停用后可重新启用；轮换后旧 Key 立即失效。管理 Key 保留，避免失去管理入口。</p>
+        <div class="scroll"><table><thead><tr><th>名称</th><th>权限 / 隐私</th><th>状态</th><th>用量与限额</th><th>Key</th><th>操作</th></tr></thead><tbody id="keys"></tbody></table></div>
+        <p class="muted">停用后可重新启用；轮换后旧 Key 立即失效。管理 Key 保留且不设使用限制，避免失去管理入口。</p>
+      </section>
+      <section class="card">
+        <div class="card-head">
+          <h2>日志设置与运行日志</h2>
+          <span class="grow"></span>
+          <button type="button" id="log-refresh">刷新日志</button>
+        </div>
+        <label class="switch-inline" for="log-prompt-toggle">
+          <span><b>允许在日志中记录提示词</b><small>开启后记录正面、负面与角色提示词摘要；若使用者在个人端勾选了「提示词不记录到日志」，服务端将自动跳过其提示词。</small></span>
+          <input type="checkbox" class="switch" id="log-prompt-toggle">
+        </label>
+        <div class="log-filters">
+          <select id="log-evt" title="按事件类型筛选">
+            <option value="">全部事件</option>
+            <option value="request">生图与工具 (request)</option>
+            <option value="quota_exceeded">配额超限拦截 (quota_exceeded)</option>
+            <option value="auth_fail,auth_rate_limit">鉴权失败与限流</option>
+            <option value="blocked">非法路径拦截 (blocked)</option>
+            <option value="agent">生图助手 (agent)</option>
+            <option value="manage">管理操作审计 (manage)</option>
+            <option value="upstream_error,queue_timeout">上游错误 / 超时</option>
+          </select>
+          <select id="log-user" title="按使用者筛选"><option value="">全部使用者</option></select>
+          <input id="log-q" type="search" placeholder="搜索接口、模型、错误或提示词…" autocomplete="off">
+          <label class="log-chk"><input type="checkbox" id="log-err">仅看异常</label>
+        </div>
+        <div class="log-wrap">
+          <table><thead><tr><th>时间</th><th>事件</th><th>使用者</th><th>详情</th><th>消耗</th><th>状态 / 耗时</th></tr></thead><tbody id="logs-body"></tbody></table>
+        </div>
       </section>
       <section class="card">
         <h2>灵感画廊 · Gelbooru 配置</h2>
@@ -88,7 +158,35 @@
         <p class="muted">保存后立即生效，无需重启服务；API Key 不会回显。</p>
       </section>
     </div>
-    <dialog id="secret"><h2>中转 Key</h2><p id="secret-name"></p><label>完整 Key<input id="secret-value" readonly></label><p class="muted">只把对应 Key 发给对应使用者。API 地址：https://nai.abysesaki.top</p><div class="row"><button id="copy" class="primary">复制 Key</button><button id="close">关闭</button></div></dialog>
+    <dialog id="secret"><h2>中转 Key</h2><p id="secret-name"></p><label>完整 Key<input id="secret-value" readonly></label><p class="muted">只把对应 Key 发给对应使用者。API 地址：<code id="api-origin"></code></p><div class="row"><button id="copy" class="primary">复制 Key</button><button id="close">关闭</button></div></dialog>
+    <dialog id="quota-dialog">
+      <h2 id="qd-title">自定义配额限制</h2>
+      <p class="muted small" id="qd-sub"></p>
+      <div class="q-tabs" id="qd-tabs">
+        <button type="button" data-period="daily" class="on">每日上限</button>
+        <button type="button" data-period="monthly">每月上限</button>
+        <button type="button" data-period="total">累计总上限</button>
+      </div>
+      <div class="q-field">
+        <div class="q-field-top"><span>生图张数上限（张）</span><span class="mono" id="qd-used-images"></span></div>
+        <input type="number" id="qd-lim-images" min="0" max="10000000" step="1" placeholder="0 或留空表示不限制">
+      </div>
+      <div class="q-field">
+        <div class="q-field-top"><span>Anlas 点数消耗上限（点）</span><span class="mono" id="qd-used-anlas"></span></div>
+        <input type="number" id="qd-lim-anlas" min="0" max="10000000" step="1" placeholder="0 或留空表示不限制">
+      </div>
+      <div class="q-field">
+        <div class="q-field-top"><span>V5 额度使用上限（张）</span><span class="mono" id="qd-used-v5_quota"></span></div>
+        <input type="number" id="qd-lim-v5_quota" min="0" max="10000000" step="1" placeholder="0 或留空表示不限制">
+      </div>
+      <label class="q-check" id="qd-apply-wrap" hidden><input type="checkbox" id="qd-apply-all">同时应用到当前所有普通用户（会覆盖其现有自定义限额）</label>
+      <div class="row" style="margin-top:16px">
+        <button type="button" id="qd-reset" class="danger" hidden>重置已用计数</button>
+        <span style="flex:1"></span>
+        <button type="button" id="qd-cancel">取消</button>
+        <button type="button" id="qd-save" class="primary">保存限额</button>
+      </div>
+    </dialog>
   </main>
 </body>
 </html>

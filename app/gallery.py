@@ -23,6 +23,7 @@ from fastapi import APIRouter, Request
 from starlette.responses import FileResponse, JSONResponse
 
 from .management import bearer
+from .security import BadContentLengthError, BodyTooLargeError, read_body_limited
 
 MAX_IMAGE = 40 << 20
 MAX_THUMB = 1 << 20
@@ -254,11 +255,14 @@ def create_gallery_router(store, gallery: Gallery):
 
     async def json_body(request: Request):
         try:
-            body = json.loads(await request.body())
+            raw = await read_body_limited(request, 256 << 10)
+            body = json.loads(raw)
             if not isinstance(body, dict):
                 raise ValueError
             return body
-        except ValueError:
+        except BodyTooLargeError:
+            raise GalleryError(413, '请求太大') from None
+        except (ValueError, BadContentLengthError):
             raise GalleryError(400, '请求格式不对') from None
 
     def guarded(fn):
@@ -282,9 +286,12 @@ def create_gallery_router(store, gallery: Gallery):
     @router.post('/items')
     async def upload(request: Request):
         async def go(r, uid):
-            if int(r.headers.get('content-length') or 0) > MAX_IMAGE + MAX_THUMB + MAX_META + 8:
-                raise GalleryError(413, f'单张图片不能超过 {MAX_IMAGE >> 20} MB')
-            raw = await r.body()
+            try:
+                raw = await read_body_limited(r, MAX_IMAGE + MAX_THUMB + MAX_META + 8)
+            except BodyTooLargeError:
+                raise GalleryError(413, f'单张图片不能超过 {MAX_IMAGE >> 20} MB') from None
+            except BadContentLengthError:
+                raise GalleryError(400, '请求格式不对') from None
             meta, thumb, image = parse_upload(raw)
             item, existed, summary = gallery.add(uid, meta, thumb, image)
             return {'item': item, 'existed': existed, **summary}
@@ -298,7 +305,10 @@ def create_gallery_router(store, gallery: Gallery):
             # 图片内容不会变（id 唯一），浏览器可以一直缓存；private 防止中间代理缓存。
             # Vary: Authorization 让浏览器按 key 分开缓存，同一浏览器换人登录拿不到上一个人的缓存
             return FileResponse(found[0], media_type=found[1], headers={
-                'Cache-Control': 'private, max-age=31536000, immutable', 'Vary': 'Authorization'})
+                'Cache-Control': 'private, max-age=31536000, immutable',
+                'Vary': 'Authorization',
+                'X-Content-Type-Options': 'nosniff',
+            })
         return await guarded(go)(request)
 
     @router.get('/items/{item_id}/image')

@@ -273,7 +273,7 @@ def create_booru_router(store, booru: Booru):
             finally:
                 await res.aclose()
 
-        headers = {'Cache-Control': 'private, max-age=86400', 'Vary': 'Authorization'}
+        headers = {'Cache-Control': 'private, max-age=86400', 'Vary': 'Authorization', 'X-Content-Type-Options': 'nosniff'}
         if size:
             headers['Content-Length'] = str(size)
         return StreamingResponse(body(), media_type=ctype, headers=headers)

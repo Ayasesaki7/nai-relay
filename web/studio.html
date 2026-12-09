@@ -39,6 +39,7 @@
       </div>
       <div class="st-rail-foot">
         <a id="manage-link" class="st-nav" href="/manage" hidden title="管理中转 Key 和 NAI 令牌"><span class="st-ic" data-icon="manage"></span><span>管理</span></a>
+        <button type="button" class="st-nav" id="settings-open" title="个人设置、配额与日志隐私"><span class="st-ic" data-icon="settings"></span><span>设置</span></button>
         <button type="button" class="st-nav" id="ui-switch" title="切换回旧版单页界面（随时可以再切回来）"><span class="st-ic" data-icon="switch"></span><span>旧版</span></button>
         <div class="user st-user">
           <span class="avatar" id="user-avatar"></span>
@@ -171,6 +172,10 @@
               <label class="switch-row">
                 <span><b>流式生图（实时预览）</b><small>开启：边画边看去噪过程；关闭：使用传统整图生成</small></span>
                 <input type="checkbox" class="switch" data-key="streamPreview">
+              </label>
+              <label class="switch-row" id="privacy-prompt-row">
+                <span><b>提示词不记录到日志</b><small>开启后服务端日志仅记录尺寸、步数、消耗等参数，不记任何提示词</small></span>
+                <input type="checkbox" class="switch" id="no-log-prompt">
               </label>
             </section>
           </div>

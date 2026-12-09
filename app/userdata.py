@@ -15,6 +15,7 @@ from fastapi import APIRouter, Request
 from starlette.responses import JSONResponse
 
 from .management import bearer
+from .security import BadContentLengthError, BodyTooLargeError, read_body_limited
 
 KINDS = {'library': 2 << 20, 'snapshots': 4 << 20, 'booru': 4 << 20, 'agent': 16 << 20, 'skills': 8 << 20}  # 每份文档的大小上限（字节）；booru = 灵感画廊的收藏，skills = 助手的技能
 
@@ -84,9 +85,12 @@ def create_userdata_router(store, userdata: UserData):
             return _error(401, 'Invalid proxy key')
         if kind not in KINDS:
             return _error(404, '没有这种数据')
-        raw = await request.body()
-        if len(raw) > KINDS[kind] + 1024:
+        try:
+            raw = await read_body_limited(request, KINDS[kind] + 1024)
+        except BodyTooLargeError:
             return _error(413, f'数据太大（上限 {KINDS[kind] >> 20} MB），删掉一些再保存')
+        except BadContentLengthError:
+            return _error(400, '请求格式不对')
         try:
             body = json.loads(raw)
             rev, data = body['rev'], body['data']
