@@ -166,3 +166,60 @@ test('estimateCost accounts for charRef surcharge while keeping Opus first-image
   assert.equal(withRef.total, withRef.per * 3 + 20);
   assert.ok(withRef.total > withoutRef.total);
 });
+
+test('disabled charRefs (enabled: false) are skipped in buildGenerateBody, estimateCost, and pickVaryRefs', () => {
+  const disabledA = { ...CHAR_A, enabled: false };
+  const enabledB = { ...CHAR_B, enabled: true };
+  const opus = { isOpus: true, active: true };
+  const baseState = {
+    modelId: 'nai-diffusion-4-5-full',
+    prompt: '1girl',
+    negative: '',
+    ucPreset: 'heavy',
+    quality: true,
+    characters: [],
+    autoPosition: true,
+    width: 832,
+    height: 1216,
+    steps: 28,
+    scale: 5,
+    sampler: 'k_euler_ancestral',
+    noiseSchedule: 'karras',
+    cfgRescale: 0,
+    nSamples: 1,
+    variety: false,
+    transparent: false,
+    base: null,
+    charRefs: [disabledA],
+    vibes: [{ ...VIBE_1 }],
+  };
+
+  // All charRefs disabled -> omit director_reference_images and fall back to vibes
+  const bodyFallback = buildGenerateBody(baseState, { seed: 42, vibes: [{ encoded: 'RU5DMQ==', strength: 0.6, info: 1 }] });
+  assert.equal(bodyFallback.parameters.director_reference_images, undefined);
+  assert.deepEqual(bodyFallback.parameters.reference_image_multiple, ['RU5DMQ==']);
+
+  // Mixed enabled + disabled -> only enabled charRef sent, vibes suppressed
+  const bodyMixed = buildGenerateBody({ ...baseState, charRefs: [disabledA, enabledB] }, { seed: 42, vibes: [{ encoded: 'RU5DMQ==', strength: 0.6, info: 1 }] });
+  assert.deepEqual(bodyMixed.parameters.director_reference_images, ['QkJC']);
+  assert.equal(bodyMixed.parameters.reference_image_multiple, undefined);
+
+  // Cost removes +5 Anlas surcharge for disabled charRefs
+  const costDisabled = estimateCost({ ...baseState, charRefs: [disabledA], vibes: [] }, opus);
+  const costMixed = estimateCost({ ...baseState, charRefs: [disabledA, enabledB], vibes: [] }, opus);
+  assert.equal(costDisabled.extra, 0);
+  assert.equal(costMixed.extra, 5);
+
+  // pickVaryRefs skips disabled current charRefs and falls back to vibes
+  const legacy = { params: { modelId: 'nai-diffusion-4-5-full' } };
+  const varyFallback = pickVaryRefs(legacy, { charRefs: [disabledA], vibes: [VIBE_1] }, 'nai-diffusion-4-5-full');
+  assert.deepEqual(varyFallback.charRefs, []);
+  assert.equal(varyFallback.charSource, null);
+  assert.equal(varyFallback.vibes.length, 1);
+  assert.equal(varyFallback.vibeSource, 'current');
+
+  const varyMixed = pickVaryRefs(legacy, { charRefs: [disabledA, enabledB], vibes: [VIBE_1] }, 'nai-diffusion-4-5-full');
+  assert.equal(varyMixed.charRefs.length, 1);
+  assert.equal(varyMixed.charRefs[0].hash, 'hB');
+  assert.deepEqual(varyMixed.vibes, []);
+});

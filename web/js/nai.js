@@ -155,7 +155,7 @@ export function pickVaryRefs(rec, current, modelId) {
   const hasSavedVibe = Array.isArray(rec?.vibes);
   const rawChar = hasSavedChar ? rec.charRefs : (current?.charRefs || []);
   const charRefs = c.charRef
-    ? rawChar.filter((x) => x && (c.outfitRef || x.type !== 'costume')).map((x) => ({ ...x }))
+    ? rawChar.filter((x) => x && x.enabled !== false && (c.outfitRef || x.type !== 'costume')).map((x) => ({ ...x }))
     : [];
   const rawVibe = hasSavedVibe ? rec.vibes : (current?.vibes || []);
   const vibes = c.vibe && !charRefs.length ? rawVibe.map((x) => ({ ...x })) : [];

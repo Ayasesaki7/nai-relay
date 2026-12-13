@@ -47,7 +47,7 @@ function cloneForMatrix(baseState) {
     ...baseState,
     characters: Array.isArray(baseState.characters) ? baseState.characters.map((c) => ({ ...c })) : [],
     base: baseState.base ? { ...baseState.base } : null,
-    charRefs: Array.isArray(baseState.charRefs) ? [...baseState.charRefs] : [],
+    charRefs: Array.isArray(baseState.charRefs) ? baseState.charRefs.map((r) => ({ ...r })) : [],
     vibes: Array.isArray(baseState.vibes) ? [...baseState.vibes] : [],
   };
 }

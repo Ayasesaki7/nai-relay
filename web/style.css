@@ -605,8 +605,25 @@ input[type="range"]:focus { box-shadow: none; }
 .ref-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .ref-top .seg { flex: 1; padding: 2px; }
 .ref-top .seg button { padding: 3px 0; font-size: 12px; }
+.ref-head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.ref-head .ref-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); font-weight: 500; }
+.ref-head .switch, .ref-head .icon-btn { flex: none; }
+.ref-bulk-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+}
 .ref-status { font-size: 11px; color: var(--faint); }
 .ref-status.ok { color: var(--ok); }
+.ref-card.off { opacity: 0.5; }
 .ref-card.na { opacity: 0.65; border-style: dashed; }
 .ref-outfit-toggle { margin-top: 4px; align-self: flex-start; font-size: 12px; color: var(--muted); }
 

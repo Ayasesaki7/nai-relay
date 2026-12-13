@@ -934,7 +934,8 @@ function renderTabs() {
 
 function updateBadges() {
   const [a, b, c] = $('#ref-tabs').querySelectorAll('.badge');
-  a.textContent = S.charRefs.length || '';
+  const enabledRefs = S.charRefs.filter((r) => r.enabled !== false).length;
+  a.textContent = !S.charRefs.length ? '' : (enabledRefs === S.charRefs.length ? String(S.charRefs.length) : `${enabledRefs}/${S.charRefs.length}`);
   b.textContent = S.vibes.length || '';
   c.textContent = S.base ? (S.base.mask ? '重绘' : '图') : '';
 }
@@ -950,13 +951,30 @@ function refsChanged() {
 function renderCharRefs() {
   const c = caps();
   const isV5 = model().v5;
+  const enabledRefs = S.charRefs.filter((r) => r.enabled !== false);
+  const activeRefs = N.activeCharRefs(S.charRefs, c, N.actionOf(S));
   const items = [assetBar('ref')];
   if (!c.charRef) items.push(h('div', { class: 'notice' }, '当前模型不支持精准参考。'));
-  if (S.base?.mask && !c.charRefInpainting && S.charRefs.length) {
+  if (S.base?.mask && !c.charRefInpainting && enabledRefs.length) {
     items.push(h('div', { class: 'notice' }, '当前模型暂不支持在局部重绘（Inpainting）中使用精准参考，重绘时会自动跳过精准参考图。'));
   }
-  if (!c.outfitRef && S.charRefs.some((r) => r.type === 'costume')) {
+  if (!c.outfitRef && enabledRefs.some((r) => r.type === 'costume')) {
     items.push(h('div', { class: 'notice' }, '当前模型不支持「服装（Outfit）」参考，生成时会自动跳过服装参考图（切换到 V5 后生效）。'));
+  }
+  if (S.charRefs.length >= 2) {
+    const anyOn = enabledRefs.length > 0;
+    items.push(h('div', { class: 'ref-bulk-bar' },
+      h('span', {}, anyOn ? `已启用 ${enabledRefs.length} / ${S.charRefs.length} 张` : `全部已停用（共 ${S.charRefs.length} 张）`),
+      h('input', {
+        type: 'checkbox',
+        class: 'switch',
+        checked: anyOn,
+        title: anyOn ? '全部停用角色参考' : '全部启用角色参考',
+        onchange: (e) => {
+          for (const r of S.charRefs) r.enabled = e.target.checked;
+          refsChanged();
+        },
+      })));
   }
   for (const r of S.charRefs) items.push(charRefCard(r, c));
   items.push(dropzone(
@@ -970,7 +988,7 @@ function renderCharRefs() {
       ? 'V5 精准参考：强度范围 0 ~ 5.0（风格参考不够明显时可拉高到 1.0 以上）；「角色」和「角色+风格」可勾选「尽量保持同款服装」。每张参考图每次生成额外消耗 5 Anlas。'
       : '强度越高越像参考图；保真度越高细节越贴近。每张参考图每次生成额外消耗 5 Anlas（Opus 也收费）。'));
   }
-  if (S.charRefs.length && S.vibes.length && c.charRef) {
+  if (activeRefs.length && S.vibes.length && c.charRef) {
     items.push(h('div', { class: 'notice' }, '同时设置了氛围迁移：两者不能同时使用，生成时优先使用精准参考。'));
   }
   $('#pane-charRef').replaceChildren(...items);
@@ -989,6 +1007,7 @@ async function addCharRef(files) {
       const thumbMime = thumbInfo?.thumb?.type || 'image/png';
       S.charRefs.push({
         id: uid(),
+        enabled: true,
         b64,
         b64V5,
         hash: rememberRef(b64),
@@ -1010,26 +1029,38 @@ function charRefCard(r, c = caps()) {
   const maxStr = c.charRefStrengthMax || 1;
   const stepStr = c.outfitRef ? 0.05 : 0.01;
   if (!c.charRefFidelity && r.strength > maxStr) r.strength = maxStr;
+  const enabled = r.enabled !== false;
   const showOutfitToggle = c.outfitRef && (r.type === 'character' || r.type === 'character&style');
   const preferOutfit = r.preferSameOutfit ?? (r.type === 'character&style');
   const unsupportedOutfit = !c.outfitRef && r.type === 'costume';
   const thumbSrc = r.url && !r.url.startsWith('blob:') ? r.url : (r.b64 ? `data:image/png;base64,${r.b64}` : (r.url || ''));
-  return h('div', { class: `ref-card${unsupportedOutfit ? ' na' : ''}` },
+  return h('div', { class: `ref-card${!enabled ? ' off' : ''}${unsupportedOutfit ? ' na' : ''}` },
     h('img', { class: 'ref-thumb', src: thumbSrc, alt: '' }),
     h('div', { class: 'ref-body' },
-      r.name ? h('div', { class: 'ref-name' }, r.name) : null,
-      h('div', { class: 'ref-top' },
-        seg(N.refTypesFor(c).some(([k]) => k === r.type) ? N.refTypesFor(c) : N.REF_TYPES, r.type, (v) => {
-          r.type = v;
-          if (r.preferSameOutfit === undefined) r.preferSameOutfit = v === 'character&style';
-          renderCharRefs();
-          updateCost();
+      h('div', { class: 'ref-head' },
+        h('span', { class: 'ref-name', title: r.name || r.fileName || '参考图' }, r.name || r.fileName || '参考图'),
+        h('input', {
+          type: 'checkbox',
+          class: 'switch',
+          checked: enabled,
+          title: enabled ? '已启用 · 点此临时停用' : '已停用 · 点此启用',
+          onchange: (e) => {
+            r.enabled = e.target.checked;
+            refsChanged();
+          },
         }),
         saveAssetBtn(r, 'ref'),
         removeBtn(() => {
           if (r.url?.startsWith('blob:')) URL.revokeObjectURL(r.url);
           S.charRefs = S.charRefs.filter((x) => x !== r);
           refsChanged();
+        })),
+      h('div', { class: 'ref-top' },
+        seg(N.refTypesFor(c).some(([k]) => k === r.type) ? N.refTypesFor(c) : N.REF_TYPES, r.type, (v) => {
+          r.type = v;
+          if (r.preferSameOutfit === undefined) r.preferSameOutfit = v === 'character&style';
+          renderCharRefs();
+          updateCost();
         })),
       showOutfitToggle
         ? h('label', { class: 'mini-switch ref-outfit-toggle', title: '开启后，生成结果会更严格地跟随参考图里角色的服装（Prefer same outfit）' },
@@ -1260,6 +1291,7 @@ async function useAssets(items) {
         strength: 1,
         fidelity: 0.8,
         ...x.params,
+        enabled: true,
         asset: x.id,
         name: x.name,
       });
@@ -1763,10 +1795,16 @@ function generateProblem(src) {
 /** 按给定参数生成并存进历史；src 默认是界面上的参数，助手生图时传入批准那一刻冻结的参数 */
 async function generateWith(src, signal, opts = {}) {
   const R = opts.asIs ? src : resolvedState(src);
-  const c = N.capsOf(N.modelById(src.modelId));
-  const seed = src.seed !== '' ? Number(src.seed) : randomSeed();
-  const vibes = c.vibe && src.vibes.length && !(c.charRef && src.charRefs.length) ? await encodeVibes(signal, src) : [];
+  const srcModel = N.modelById(src.modelId);
   const baseAction = N.actionOf(R);
+  const bodyModel = baseAction === 'infill' && srcModel.v5 && srcModel.curated
+    ? N.modelById('nai-diffusion-4-5-curated')
+    : srcModel;
+  const bodyCaps = N.capsOf(bodyModel);
+  const seed = src.seed !== '' ? Number(src.seed) : randomSeed();
+  const vibes = bodyCaps.vibe && baseAction !== 'infill' && src.vibes.length && !N.activeCharRefs(src.charRefs, bodyCaps, baseAction).length
+    ? await encodeVibes(signal, src)
+    : [];
   const baseLabel = opts.busy || (baseAction === 'infill' ? '局部重绘中' : baseAction === 'img2img' ? '图生图中' : '生成中');
   setBusyText(baseLabel);
   let blobs;
@@ -1889,7 +1927,7 @@ function paintQueueBtn() {
 }
 
 /** 冻结一份生成参数：文字参数深拷贝，参考图沿用同一份（不会被助手改） */
-const freezeState = () => ({ ...structuredClone(pick(S, PARAM_KEYS)), base: S.base, charRefs: [...S.charRefs], vibes: [...S.vibes] });
+const freezeState = () => ({ ...structuredClone(pick(S, PARAM_KEYS)), base: S.base, charRefs: S.charRefs.map((r) => ({ ...r })), vibes: [...S.vibes] });
 
 /** 改参数（助手的修改、撤销都走这里）：提示词进撤销栈，换模型走 switchModel */
 function applyParams(patch) {

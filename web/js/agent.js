@@ -937,10 +937,11 @@ export function createAgent(deps) {
       references: {
         base_image: s.base ? (s.base.mask ? '有（局部重绘，尺寸跟随底图，不能改）' : '有（图生图，尺寸跟随底图，不能改）') : '无',
         character_refs: c.charRef
-          ? (s.base?.mask && !c.charRefInpainting
-            ? `已设置 ${s.charRefs.length} 张（当前模型在局部重绘中不支持精准参考，重绘时会自动跳过）`
+          ? (s.base?.mask && !c.charRefInpainting && s.charRefs.some((r) => r.enabled !== false)
+            ? `已设置 ${s.charRefs.filter((r) => r.enabled !== false).length} 张（当前模型在局部重绘中不支持精准参考，重绘时会自动跳过）`
             : s.charRefs.map((r) => ({
               name: r.name || r.fileName || undefined,
+              enabled: r.enabled !== false,
               type: r.type || 'character&style',
               prefer_same_outfit: c.outfitRef && (r.type === 'character' || r.type === 'character&style')
                 ? (r.preferSameOutfit ?? (r.type === 'character&style'))
