@@ -97,6 +97,16 @@ export function b64ToBytes(b64) {
   return out;
 }
 
+export function b64ToBlob(b64, type = 'image/png') {
+  return new Blob([b64ToBytes(b64)], { type });
+}
+
+export function dataUrlToBlob(url) {
+  const m = /^data:([^;,]+)?(?:;charset=[^;,]+)?;base64,(.+)$/i.exec(String(url || '').trim());
+  if (!m) return null;
+  return b64ToBlob(m[2], m[1] || 'application/octet-stream');
+}
+
 export async function blobToB64(blob) {
   return bytesToB64(new Uint8Array(await blob.arrayBuffer()));
 }

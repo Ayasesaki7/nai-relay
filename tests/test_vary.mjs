@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildGenerateBody, estimateCost, pickVaryRefs } from '../web/js/nai.js';
+import { b64ToBlob, dataUrlToBlob } from '../web/js/util.js';
 
 const CHAR_A = Object.freeze({ hash: 'hA', b64: 'QUFB', type: 'character&style', strength: 1, fidelity: 0.8 });
 const CHAR_B = Object.freeze({ hash: 'hB', b64: 'QkJC', type: 'character', strength: 0.7, fidelity: 0.6 });
@@ -222,4 +223,17 @@ test('disabled charRefs (enabled: false) are skipped in buildGenerateBody, estim
   assert.equal(varyMixed.charRefs.length, 1);
   assert.equal(varyMixed.charRefs[0].hash, 'hB');
   assert.deepEqual(varyMixed.vibes, []);
+});
+
+test('b64ToBlob and dataUrlToBlob decode base64 image data without fetch()', async () => {
+  const b1 = b64ToBlob('SGVsbG8=', 'image/png');
+  assert.equal(b1.type, 'image/png');
+  assert.equal(await b1.text(), 'Hello');
+
+  const b2 = dataUrlToBlob('data:image/webp;base64,V2ViUA==');
+  assert.equal(b2.type, 'image/webp');
+  assert.equal(await b2.text(), 'WebP');
+
+  assert.equal(dataUrlToBlob('https://example.com/a.png'), null);
+  assert.equal(dataUrlToBlob(''), null);
 });

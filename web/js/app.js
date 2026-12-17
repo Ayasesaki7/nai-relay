@@ -12,7 +12,7 @@ import { createShell, UI_MODE, switchUi } from './shell.js';
 import { openShareModal } from './share.js';
 import { parseNaiStream } from './stream.js';
 import {
-  $, h, icon, blobToB64, bytesToB64, hashString, padForReference, bucketForReference, fitDims, resizeToPng, makeThumb,
+  $, h, icon, b64ToBlob, dataUrlToBlob, blobToB64, bytesToB64, hashString, padForReference, bucketForReference, fitDims, resizeToPng, makeThumb,
   quantizeMask, unzip, isImageBytes, readPngText, readStealthMeta, zipFiles, store, safeStorage, uid, randomSeed, clamp,
   debounce,
 } from './util.js';
@@ -1221,8 +1221,14 @@ async function saveRefToAssets(r, kind, btn) {
       toast('已把当前设置存为这个素材的默认值', 'ok');
       return;
     }
-    const srcUrl = r.b64 ? `data:image/png;base64,${r.b64}` : r.url;
-    const blob = await (await fetch(srcUrl)).blob();
+    const rawB64 = (kind === 'ref' && r.b64V5) || r.b64;
+    let blob = rawB64 ? b64ToBlob(rawB64, 'image/png') : dataUrlToBlob(r.url);
+    if (!blob) {
+      if (!r.url) throw new Error('缺少图片数据');
+      const res = await fetch(r.url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      blob = await res.blob();
+    }
     const encodings = [];
     if (kind === 'vibe') {
       for (const m of N.MODELS.filter((x) => N.capsOf(x).vibe)) {
