@@ -43,8 +43,8 @@ ORIGIN = os.environ.get("ORIGIN", "https://novelai.net").rstrip("/")
 
 # 生图排队：同一时间只放一个请求出去
 QUEUE_TIMEOUT = float(os.environ.get("QUEUE_TIMEOUT", "300"))  # 排队最多等多久（秒）
-MIN_INTERVAL = float(os.environ.get("MIN_INTERVAL", "1.0"))  # 两次生成之间最少间隔（秒）
-JITTER = float(os.environ.get("JITTER", "1.5"))  # 在最少间隔上再加 0~JITTER 秒随机
+MIN_INTERVAL = float(os.environ.get("MIN_INTERVAL", "3.0"))  # 两次生成之间最少间隔（秒）
+JITTER = float(os.environ.get("JITTER", "3.0"))  # 在最少间隔上再加 0~JITTER 秒随机
 
 UPSTREAM_TIMEOUT = float(os.environ.get("UPSTREAM_TIMEOUT", "300"))
 MAX_BODY_MB = float(os.environ.get("MAX_BODY_MB", "50"))
