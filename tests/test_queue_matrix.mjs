@@ -89,7 +89,8 @@ test('buildMatrixStates resolves sampler aliases and validates strength/base req
   assert.equal(withBase.base.strength, 0.7); // 不污染原始对象
 });
 
-test('buildMatrixStates caps output at MAX_MATRIX (64)', () => {
+test('buildMatrixStates caps output at MAX_MATRIX (20)', () => {
+  assert.equal(MAX_MATRIX, 20);
   const ten = Array.from({ length: 10 }, (_, i) => i + 1).join(',');
   const res = buildMatrixStates(baseState(), {
     x: { type: 'seed', values: ten },

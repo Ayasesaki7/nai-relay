@@ -358,7 +358,7 @@ const COST_WARN = 20;
 const PERMS = [['ask', '每次询问'], ['auto', '自动批准'], ['deny', '不允许']];
 const PERM_HINT = {
   ask: '助手想出图时弹出审批卡片，你点「批准」才会提交。',
-  auto: '直接按当时的参数自动出图，不限制每轮次数（随时可点「停止」中断）。',
+  auto: '直接按当时的参数自动出图，不用你点批准（随时可点「停止」中断）。没人看着时连续自动出图可能被 NovelAI 当成机器操作、限制账号，建议只在你守着的时候开。',
   deny: '助手只改参数，不能出图，要出图你自己点「生成」。',
 };
 const TAG_CATS = { general: 0, artist: 1, copyright: 3, character: 4, meta: 5 };
@@ -743,7 +743,9 @@ const normDoc = (d) => {
       conn: typeof s.conn === 'string' ? s.conn : '',
       models: s.models && typeof s.models === 'object' ? s.models : {},
       efforts: s.efforts && typeof s.efforts === 'object' ? s.efforts : {},
-      permission: PERMS.some((p) => p[0] === s.permission) ? s.permission : 'ask',
+      // 「自动批准」改成默认关：这版之前选过的会退回「每次询问」，要用户在这版里亲手再选一次（autoGenOk 记下）
+      permission: PERMS.some((p) => p[0] === s.permission) && (s.permission !== 'auto' || s.autoGenOk === true) ? s.permission : 'ask',
+      autoGenOk: s.autoGenOk === true,
       preamble: typeof s.preamble === 'string' ? s.preamble : '',
       system: typeof s.system === 'string' ? s.system : '',
       unlock: s.unlock !== false,
@@ -2384,7 +2386,7 @@ export function createAgent(deps) {
         h('div', { class: 'ag-sec' }, h('b', {}, '出图权限'),
           h('div', { class: 'seg' }, PERMS.map(([id, label]) => h('button', {
             type: 'button', class: s.permission === id ? 'on' : '',
-            onclick: () => { setSettings({ permission: id }); paint(); },
+            onclick: () => { setSettings(id === 'auto' ? { permission: id, autoGenOk: true } : { permission: id }); paint(); },
           }, label))),
           h('p', { class: 'faint small' }, PERM_HINT[s.permission])),
         h('div', { class: 'ag-sec' }, h('b', {}, '创作模式'),

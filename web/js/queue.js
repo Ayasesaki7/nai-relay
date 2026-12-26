@@ -3,8 +3,12 @@
 import { h, icon, uid, clamp, randomSeed } from './util.js';
 import { joinTags, SAMPLERS } from './nai.js';
 
-const MAX_RUNS = 100;
-export const MAX_MATRIX = 64;
+// NovelAI 不希望无人值守地连续自动出图（可能被当成机器操作限制账号），
+// 所以一次最多排 20 次，两张之间随机隔 3–6 秒，不一张接一张地连发。
+const MAX_RUNS = 20;
+export const MAX_MATRIX = 20;
+export const GAP_MIN_MS = 3000;
+export const GAP_MAX_MS = 6000;
 const STATUS = { wait: '等待', run: '生成中', done: '完成', fail: '失败', pause: '已暂停' };
 
 export const MATRIX_AXES = [
@@ -124,7 +128,7 @@ function applyAxis(st, axis, rawVal) {
 }
 
 /**
- * 构造 1–2 轴参数矩阵的笛卡尔积状态列表（上限 MAX_MATRIX = 64）。
+ * 构造 1–2 轴参数矩阵的笛卡尔积状态列表（上限 MAX_MATRIX = 20）。
  * 返回 { items: [{ state, label, x, y }], total, truncated, seed, error }
  */
 export function buildMatrixStates(baseState, cfg, opts = {}) {
@@ -180,7 +184,8 @@ export function buildMatrixStates(baseState, cfg, opts = {}) {
  *       onChange()               队列状态变了（刷新按钮上的进度）
  */
 export function createQueue(deps) {
-  const Q = { jobs: [], paused: false, active: null, streak: 0, timer: 0 };
+  const Q = { jobs: [], paused: false, active: null, streak: 0, timer: 0, nextAt: 0 };
+  const gap = deps.gap || (() => GAP_MIN_MS + Math.random() * (GAP_MAX_MS - GAP_MIN_MS));
   const ui = {
     close: null, list: null, head: null, runs: 4, tab: 'single',
     matrix: {
@@ -233,6 +238,9 @@ export function createQueue(deps) {
     if (Q.active || Q.paused) return;
     const job = nextJob();
     if (!job) return;
+    // 上一张出完还没隔够间隔：加任务、继续、重试都会立刻 schedule()，这里统一挡住
+    const wait = Q.nextAt - Date.now();
+    if (wait > 0) return schedule(wait);
     if (deps.isBusy()) return schedule(1500); // 等手动生成或助手生图结束
     Q.active = job;
     job.status = 'run';
@@ -255,6 +263,7 @@ export function createQueue(deps) {
       if (job.cost) job.spent += job.cost.anlas;
       job.status = left(job) > 0 ? 'wait' : 'done';
       Q.streak = 0;
+      Q.nextAt = Date.now() + gap();
     } else if (r.aborted) {
       job.status = 'wait';
       if (!Q.paused) {
@@ -275,7 +284,7 @@ export function createQueue(deps) {
       const s = stats();
       toast(`批量任务跑完了：成功 ${s.done} 次，共 ${s.images} 张${s.failed ? `，${s.failed} 组失败` : ''}`, s.failed ? 'info' : 'ok', 6000);
     }
-    schedule(r.ok ? 300 : 1500);
+    schedule(r.ok ? Math.max(0, Q.nextAt - Date.now()) : 1500);
   }
 
   function add(count) {
@@ -375,6 +384,7 @@ export function createQueue(deps) {
       ui.runs = n;
       const imgs = n * (state.nSamples || 1);
       let t = `共 ${imgs} 张`;
+      if (+input.value > MAX_RUNS) t += `（每组最多 ${MAX_RUNS} 次）`;
       if (cost) t += cost.anlas ? `，约 ${anlasText(cost.anlas * n)}` : `，${cost.text}`;
       const bal = deps.anlas();
       if (cost && bal != null && cost.anlas * n + stats().need > bal) t += '（超过当前余额）';
@@ -569,7 +579,7 @@ export function createQueue(deps) {
         Q.jobs.some((j) => j.status === 'done')
           ? h('button', { class: 'btn ghost small', type: 'button', onclick: clearFinished }, '清除已完成') : null),
       h('div', { class: 'q-bar big' }, h('i', { style: { width: `${pct}%` } })),
-      h('small', { class: 'faint' }, '消耗按 NAI 计价公式估算；大家共用一个账号，余额变化里也包含别人的生成。队列只保存在这个页面，刷新会清空。'));
+      h('small', { class: 'faint' }, `每张出完会随机隔 ${GAP_MIN_MS / 1000}–${GAP_MAX_MS / 1000} 秒再跑下一张，免得被 NovelAI 当成机器连发。消耗按 NAI 计价公式估算；大家共用一个账号，余额变化里也包含别人的生成。队列只保存在这个页面，刷新会清空。`));
   }
 
   function paint() {
